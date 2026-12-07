@@ -9,6 +9,16 @@ sudo raspi-config
 ```
 `System Options` → `Boot / Auto Login` → `Desktop Autologin` を選択。
 
+## 1.5 タイムゾーンを日本時間にする
+
+cron の消灯・点灯(下記3)は OS のタイムゾーンで動く。初期設定が UTC のままだと9時間ずれるため、日本時間に合わせる。
+(表示画面の毎朝8時の自動リロードはブラウザ側で日本時間を計算するので OS 設定に依存しないが、cron と揃えておく)
+
+```
+sudo timedatectl set-timezone Asia/Tokyo
+timedatectl   # "Time zone: Asia/Tokyo (JST, +0900)" と出ることを確認
+```
+
 ## 2. Chromiumキオスクモードの自動起動
 
 Raspberry Pi OS のバージョンによってデスクトップ環境が異なる(Bookworm以降はWayland/labwcがデフォルト、
@@ -73,7 +83,7 @@ $HOME/start-kiosk.sh &
 crontab -e
 ```
 
-以下を追記(20時消灯・8時点灯):
+以下を追記(20時消灯・8時点灯。時刻は OS のタイムゾーン=1.5で設定した日本時間):
 
 ```
 0 20 * * * /usr/bin/vcgencmd display_power 0
@@ -85,3 +95,4 @@ crontab -e
 - ラズパイ起動 → 自動ログイン → Chromiumがキオスクモードで `/display` を全画面表示することを確認
 - 学生会の管理画面で申請を承認 → 最大60秒以内(ポーリング間隔)に表示クライアントのローテーションに反映されることを確認
 - 動画がない場合は「掲示中のコンテンツはありません」と表示されることを確認
+- 毎朝8時台(日本時間)に表示画面が1回だけ自動で再読み込みされることを確認(ネットワークに届かないときは再読み込みせず、8時台のうちに再挑戦する)
