@@ -156,7 +156,12 @@ export default function ApplyForm({
       let confirmRes = await confirmOnce().catch(() => null);
       if (!confirmRes || confirmRes.status >= 500) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
-        confirmRes = await confirmOnce();
+        confirmRes = await confirmOnce().catch(() => null);
+      }
+      if (!confirmRes) {
+        throw new Error(
+          "通信が切れたため、申請が届いたか確認できませんでした。数分おいてから、もう一度お試しいただくか、届いているか学生会にお問い合わせください。"
+        );
       }
       if (!confirmRes.ok) {
         throw new Error(await readError(confirmRes, "申請の登録に失敗しました。"));

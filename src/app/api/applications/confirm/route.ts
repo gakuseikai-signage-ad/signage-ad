@@ -33,9 +33,10 @@ export async function POST(req: NextRequest) {
       finalized = await verifyAndFinalizeUpload(supabase, incoming, input);
     } catch (err) {
       // 二重送信: 先に届いた方が移動・登録を済ませていると、後の方は「ファイルが見つからない」か
-      // 移動失敗になる。同じアップロードの行が既にあれば、確定済みとして成功を返す
+      // 移動失敗になる。同じアップロードの行が既にあれば、確定済みとして成功を返す。
+      // 先の方がまだ移動と登録の間にいると行が無いので、少し待ちながら見直す
       if (err instanceof UploadError && (err.status === 400 || err.status === 500)) {
-        if (await isAlreadyFinalized(supabase, incoming.uuid)) {
+        if (await waitForFinalized(supabase, incoming.uuid)) {
           return NextResponse.json({ ok: true, alreadySubmitted: true });
         }
       }
@@ -57,8 +58,18 @@ export async function POST(req: NextRequest) {
 
     if (insertError) {
       console.error("[applications/confirm] 登録に失敗", insertError);
-      const { error: removeError } = await supabase.storage.from(BUCKET).remove([videoPath]);
-      if (removeError) console.error("[applications/confirm] ファイル削除に失敗", videoPath, removeError);
+      // 一時的な失敗のことがあるので、ファイルは消さず incoming に戻し、フォームの再試行で確定できるようにする
+      const { error: moveBackError } = await supabase.storage
+        .from(BUCKET)
+        .move(videoPath, incoming.path);
+      if (moveBackError) {
+        // 戻せなかったファイルは行が無く、incoming の掃除の対象にもならないので、手で消せるよう path を残す
+        console.error(
+          "[applications/confirm] incoming への戻しに失敗(孤立ファイル)",
+          { videoPath, incomingPath: incoming.path },
+          moveBackError
+        );
+      }
       return NextResponse.json({ error: "申請の登録に失敗しました。" }, { status: 500 });
     }
 
@@ -69,6 +80,23 @@ export async function POST(req: NextRequest) {
     }
     console.error("[applications/confirm] 予期しないエラー", err);
     return NextResponse.json({ error: "申請の登録に失敗しました。" }, { status: 500 });
+  }
+}
+
+// 二重送信の見直し: 0.5秒間隔で計3秒ほど(最大7回)確定済みかを確認する。
+// 検証(サイズ・先頭バイト・移動)の後に足されるので、関数の実行時間の上限を食わないよう短くとどめる
+const FINALIZED_POLL_INTERVAL_MS = 500;
+const FINALIZED_POLL_TOTAL_MS = 3000;
+
+async function waitForFinalized(
+  supabase: ReturnType<typeof createServiceRoleClient>,
+  uuid: string
+): Promise<boolean> {
+  const deadline = Date.now() + FINALIZED_POLL_TOTAL_MS;
+  for (;;) {
+    if (await isAlreadyFinalized(supabase, uuid)) return true;
+    if (Date.now() + FINALIZED_POLL_INTERVAL_MS > deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, FINALIZED_POLL_INTERVAL_MS));
   }
 }
 

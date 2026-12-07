@@ -3,10 +3,12 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { UploadError, createIncomingUpload, parseApplicationInput } from "@/lib/uploads";
 
 // 署名付きURLの大量発行(Storage への放置ファイルの量産)を抑える、IP 単位の簡易レート制限。
+// 学内は出口IPを共有していることが多いので緩めにし、署名付きURLを発行した要求だけを数える
+// (入力検証で 400/413/415 を返した要求は数えない)。
 // モジュール変数の Map なので、サーバーレス(Vercel)ではインスタンスごとの緩い制限にとどまる。
 // 厳密な制限が要るなら Upstash 等の共有ストアに移す。
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = 10;
+const RATE_LIMIT_MAX_REQUESTS = 30;
 const RATE_LIMIT_MAX_KEYS = 5000; // メモリを食い続けないための上限
 const requestLog = new Map<string, number[]>();
 
@@ -16,14 +18,19 @@ function clientIp(req: NextRequest): string {
   return first || req.headers.get("x-real-ip")?.trim() || "unknown";
 }
 
-// 枠内なら記録して true、超過なら false
-function takeRateLimit(ip: string, now: number): boolean {
+// 枠を使い切っていれば true(記録はしない)
+function isRateLimited(ip: string, now: number): boolean {
   const since = now - RATE_LIMIT_WINDOW_MS;
   const recent = (requestLog.get(ip) ?? []).filter((t) => t > since);
-  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
-    requestLog.set(ip, recent);
-    return false;
-  }
+  if (recent.length > 0) requestLog.set(ip, recent);
+  else requestLog.delete(ip);
+  return recent.length >= RATE_LIMIT_MAX_REQUESTS;
+}
+
+// 署名付きURLを発行した要求を1回として記録する
+function recordIssued(ip: string, now: number) {
+  const since = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (requestLog.get(ip) ?? []).filter((t) => t > since);
   recent.push(now);
   requestLog.delete(ip); // 挿入順を新しくし、古いキーから捨てられるようにする
   requestLog.set(ip, recent);
@@ -37,13 +44,13 @@ function takeRateLimit(ip: string, now: number): boolean {
       requestLog.delete(key);
     }
   }
-  return true;
 }
 
 // 申請 ①: 入力を検証し、Supabase Storage へ直接アップロードするための署名付きURLを返す。
 // ファイル本体はこの API を通らない(Vercel の本文上限 約4.5MB を避けるため)。
 export async function POST(req: NextRequest) {
-  if (!takeRateLimit(clientIp(req), Date.now())) {
+  const ip = clientIp(req);
+  if (isRateLimited(ip, Date.now())) {
     return NextResponse.json(
       {
         error:
@@ -59,6 +66,7 @@ export async function POST(req: NextRequest) {
     parseApplicationInput(body);
     const supabase = createServiceRoleClient();
     const { uploadPath, uploadUrl } = await createIncomingUpload(supabase);
+    recordIssued(ip, Date.now());
     return NextResponse.json({ ok: true, uploadPath, uploadUrl });
   } catch (err) {
     if (err instanceof UploadError) {
