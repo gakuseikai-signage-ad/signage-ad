@@ -3,11 +3,20 @@ import { Resend } from "resend";
 import { rejectionReasonLabel } from "@/lib/rejectionReasons";
 import { formatDate } from "@/lib/expiry";
 
-// 送信経路: GMAIL_USER と GMAIL_APP_PASSWORD が両方あれば Gmail SMTP、無ければ Resend(Gmail 未設定時の予備)。
-// どちらも未設定なら送らない。戻り値は送信できたかどうか。失敗しても呼び出し側の承認・却下処理は成功させる。
+// 送信経路(優先順):
+//   1. GAS_MAIL_URL と GAS_MAIL_SECRET が両方あれば、学生会アカウントの Google Apps Script(gas/mail-sender.gs)経由
+//   2. GMAIL_USER と GMAIL_APP_PASSWORD が両方あれば Gmail SMTP
+//   3. どちらも無ければ Resend(予備)
+// どれも未設定なら送らない。戻り値は送信できたかどうか。失敗しても呼び出し側の承認・却下処理は成功させる。
+// 上の経路で失敗しても下の経路には切り替えない(二重送信を避けるため)。
 // nodemailer は Node.js ランタイムが必要(呼び出し元の route は既定の Node.js ランタイムで動く)。
 async function sendMail(to: string, subject: string, lines: string[]): Promise<boolean> {
   const text = lines.join("\n");
+  const gasUrl = process.env.GAS_MAIL_URL?.trim();
+  const gasSecret = process.env.GAS_MAIL_SECRET?.trim();
+  if (gasUrl && gasSecret) {
+    return sendViaGas(gasUrl, gasSecret, to, subject, text);
+  }
   const gmailUser = process.env.GMAIL_USER?.trim();
   // アプリパスワードは「abcd efgh ijkl mnop」のように空白入りで貼られることがあるため除去する
   const gmailPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
@@ -15,6 +24,57 @@ async function sendMail(to: string, subject: string, lines: string[]): Promise<b
     return sendViaGmail(gmailUser, gmailPassword, to, subject, text);
   }
   return sendViaResend(to, subject, text);
+}
+
+// GAS ウェブアプリは POST を受けると 302 で script.googleusercontent.com へ転送し、
+// 転送先を GET で取りに行くと doPost の結果 JSON が返る。fetch は 302 の POST を GET に変えて追うので、
+// redirect: "follow" のまま最終応答の JSON を読む。JSON でなければ(ログイン画面の HTML など)失敗扱い。
+async function sendViaGas(
+  url: string,
+  secret: string,
+  to: string,
+  subject: string,
+  text: string
+): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret, to, subject, text }),
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000),
+    });
+    const raw = await res.text();
+    let result: { ok?: unknown; error?: unknown; remainingQuota?: unknown } | null = null;
+    try {
+      result = JSON.parse(raw);
+    } catch {
+      result = null;
+    }
+    if (!result || typeof result !== "object") {
+      // 秘密・宛先は出さない。応答本文もログイン画面などの場合があるため出さない
+      console.error("[mail] GAS での送信に失敗(応答が JSON ではない)", {
+        subject,
+        status: res.status,
+        contentType: res.headers.get("content-type"),
+      });
+      return false;
+    }
+    if (result.ok !== true) {
+      console.error("[mail] GAS での送信に失敗", {
+        subject,
+        status: res.status,
+        error: typeof result.error === "string" ? result.error : undefined,
+        remainingQuota: result.remainingQuota,
+      });
+      return false;
+    }
+    return true;
+  } catch (err) {
+    const e = err as { name?: string; message?: string };
+    console.error("[mail] GAS への送信中に例外", { subject, name: e?.name, message: e?.message });
+    return false;
+  }
 }
 
 async function sendViaGmail(
@@ -54,7 +114,7 @@ async function sendViaResend(to: string, subject: string, text: string): Promise
   const from = process.env.RESEND_FROM_EMAIL;
   if (!apiKey || !from) {
     console.error(
-      "[mail] GMAIL_USER / GMAIL_APP_PASSWORD も RESEND_API_KEY / RESEND_FROM_EMAIL も未設定のため送信しません"
+      "[mail] GAS_MAIL_URL / GAS_MAIL_SECRET も GMAIL_USER / GMAIL_APP_PASSWORD も RESEND_API_KEY / RESEND_FROM_EMAIL も未設定のため送信しません"
     );
     return false;
   }

@@ -24,12 +24,15 @@
 | `ALLOWED_ADMIN_EMAILS` | 必須 | 管理画面に入れる Google アカウント(カンマ区切り) |
 | `NEXT_PUBLIC_SUPABASE_URL` | 必須 | Supabase プロジェクトの URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | 必須 | service_role キー。サーバー側でのみ使い、ブラウザには渡さない |
-| `GMAIL_USER` / `GMAIL_APP_PASSWORD` | 必須(下の予備を使う場合を除く) | 承認・却下メールを学生会の Gmail から送る(Gmail SMTP)。アプリパスワードは16桁で、空白入りのまま貼ってもよい。未設定や送信失敗でも承認・却下は成立し、管理画面に「メール未送信」と出る |
-| `MAIL_FROM_NAME` | 任意 | 差出人の表示名(既定「学生会サイネージ」)。From は `"<表示名>" <GMAIL_USER>` |
-| `RESEND_API_KEY` / `RESEND_FROM_EMAIL` | 任意 | Gmail 未設定時の予備。`GMAIL_USER` と `GMAIL_APP_PASSWORD` の両方があれば使わない。どちらの設定も無ければメールは送らない |
+| `GAS_MAIL_URL` / `GAS_MAIL_SECRET` | 推奨(メール送信方式のいずれか1つが必須) | 学生会アカウントに置いた Google Apps Script(`gas/mail-sender.gs`)のウェブアプリ URL と共有の秘密。両方あれば GAS 経由で学生会の Gmail から送る。秘密は十分長いランダム文字列にする(例: `node -e "console.log(crypto.randomUUID()+crypto.randomUUID())"`)。GAS 側のスクリプトプロパティ `MAIL_SECRET` と同じ値 |
+| `GMAIL_USER` / `GMAIL_APP_PASSWORD` | 任意 | Gmail SMTP で送る(アプリパスワードが作れるアカウント向け)。16桁で、空白入りのまま貼ってもよい。GAS の設定があれば使わない |
+| `MAIL_FROM_NAME` | 任意 | Gmail SMTP の差出人の表示名(既定「学生会サイネージ」)。From は `"<表示名>" <GMAIL_USER>`。GAS 方式の表示名は GAS 側のスクリプトプロパティ `MAIL_FROM_NAME` で決まる |
+| `RESEND_API_KEY` / `RESEND_FROM_EMAIL` | 任意 | 予備。GAS と Gmail SMTP のどちらも未設定のときだけ使う |
 | `MAX_DISPLAY_SLOTS` | 任意 | 同時表示の上限(既定 10) |
 | `MAX_VIDEO_DURATION_SECONDS` | 任意 | 動画の尺の上限・秒(既定 30) |
 | `MAX_UPLOAD_BYTES` | 任意 | ファイルサイズの上限・バイト(既定 52428800 = 50MB)。バケットの `file_size_limit` と揃える |
+
+メールの送信方式は「GAS(`GAS_MAIL_URL` と `GAS_MAIL_SECRET`)→ Gmail SMTP(`GMAIL_USER` と `GMAIL_APP_PASSWORD`)→ Resend」の順で、設定がそろっている最初の1つだけを使う(失敗しても次の方式には切り替えない)。どれも未設定、または送信に失敗しても承認・却下は成立し、管理画面に「メール未送信」と出る。
 
 anon キー(`NEXT_PUBLIC_SUPABASE_ANON_KEY`)は使っていない。上限値は `src/lib/config.ts` に集約しており、未設定・不正値なら既定値になる。
 `/apply` と `/display` は静的に生成されるため、上限値を変えたら再デプロイする。
@@ -45,7 +48,8 @@ anon キー(`NEXT_PUBLIC_SUPABASE_ANON_KEY`)は使っていない。上限値は
    - Supabase プロジェクトを作成し、`supabase/schema.sql` を SQL Editor で実行(テーブル・videos バケット・RLS 有効化)
    - 既存の本番環境を更新するときは `supabase/migrations-2026-12.sql` を実行する
    - Google Cloud Console で OAuth クライアント ID を発行し、リダイレクト URI に `https://<ドメイン>/api/auth/callback/google` を登録
-   - 学生会の Google アカウントで2段階認証を有効にし、https://myaccount.google.com/apppasswords でアプリパスワードを発行して `GMAIL_APP_PASSWORD` に設定する(`GMAIL_USER` はそのアカウントのアドレス)
+   - メール送信(GAS 方式。詳しくは `gas/mail-sender.gs` 冒頭のコメント): 学生会の Google アカウントで https://script.google.com に新しいプロジェクトを作り、`gas/mail-sender.gs` の内容を貼る → プロジェクトの設定でスクリプトプロパティ `MAIL_SECRET`(と任意で `MAIL_FROM_NAME`)を設定 → デプロイ →「新しいデプロイ」→ 種類「ウェブアプリ」、実行ユーザー「自分」、アクセス「全員」→ 初回の権限を許可 → 表示された URL を `GAS_MAIL_URL` に、`MAIL_SECRET` と同じ値を `GAS_MAIL_SECRET` に設定する。個人の Gmail の MailApp は1日の送信数に上限がある(目安 100通/日)
+   - (GAS を使わない場合)2段階認証を有効にできるアカウントなら、https://myaccount.google.com/apppasswords でアプリパスワードを発行して `GMAIL_APP_PASSWORD` に設定する(`GMAIL_USER` はそのアカウントのアドレス)
    - Resend(予備)を使う場合は、Resend でドメイン認証を行う
 
 3. ローカル起動
