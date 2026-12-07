@@ -1,14 +1,33 @@
 "use client";
 
 import { useState } from "react";
-
-const MAX_VIDEO_DURATION_SECONDS = 30;
-const IMAGE_DISPLAY_SECONDS = 10;
-const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+import {
+  IMAGE_DISPLAY_SECONDS,
+  formatMegabytes,
+  isAllowedImageType,
+  isAllowedVideoType,
+} from "@/lib/media";
 
 type SubmitState = "idle" | "submitting" | "done" | "error";
 
-export default function ApplyPage() {
+const UNSUPPORTED_TYPE_MESSAGE =
+  "対応していないファイル形式です。動画は MP4・WebM・MOV、画像は JPEG・PNG・WebP を選んでください(iPhone の HEIC 画像は JPEG に変換してください)。";
+
+async function readError(res: Response, fallback: string): Promise<string> {
+  const body = await res.json().catch(() => ({}));
+  return typeof body.error === "string" ? body.error : fallback;
+}
+
+export default function ApplyForm({
+  maxVideoDurationSeconds,
+  maxUploadBytes,
+}: {
+  maxVideoDurationSeconds: number;
+  maxUploadBytes: number;
+}) {
+  const MAX_VIDEO_DURATION_SECONDS = maxVideoDurationSeconds;
+  const sizeLimitMessage = `ファイルサイズが上限(${formatMegabytes(maxUploadBytes)})を超えています。動画を短くするか、解像度を下げてから申請してください。`;
+
   const [applicantName, setApplicantName] = useState("");
   const [applicantType, setApplicantType] = useState<"group" | "individual">("group");
   const [applicantEmail, setApplicantEmail] = useState("");
@@ -18,6 +37,7 @@ export default function ApplyPage() {
   const [videoDuration, setVideoDuration] = useState<number | null>(null);
   const [durationError, setDurationError] = useState<string | null>(null);
   const [submitState, setSubmitState] = useState<SubmitState>("idle");
+  const [progressLabel, setProgressLabel] = useState("送信中...");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -29,7 +49,20 @@ export default function ApplyPage() {
 
     if (!selected) return;
 
-    if (ALLOWED_IMAGE_TYPES.includes(selected.type)) {
+    if (!isAllowedImageType(selected.type) && !isAllowedVideoType(selected.type)) {
+      setDurationError(UNSUPPORTED_TYPE_MESSAGE);
+      return;
+    }
+    if (selected.size <= 0) {
+      setDurationError("ファイルが空です。別のファイルを選んでください。");
+      return;
+    }
+    if (selected.size > maxUploadBytes) {
+      setDurationError(sizeLimitMessage);
+      return;
+    }
+
+    if (isAllowedImageType(selected.type)) {
       setIsImage(true);
       setVideoDuration(IMAGE_DISPLAY_SECONDS);
       setFile(selected);
@@ -43,6 +76,10 @@ export default function ApplyPage() {
     video.onloadedmetadata = () => {
       const duration = video.duration;
       URL.revokeObjectURL(url);
+      if (!Number.isFinite(duration) || duration <= 0) {
+        setDurationError("動画の尺を読み取れませんでした。別のファイルを試してください。");
+        return;
+      }
       setVideoDuration(duration);
       if (duration > MAX_VIDEO_DURATION_SECONDS) {
         setDurationError(
@@ -66,29 +103,66 @@ export default function ApplyPage() {
     setSubmitState("submitting");
     setErrorMessage(null);
 
+    const fields = {
+      applicant_name: applicantName,
+      applicant_type: applicantType,
+      applicant_email: applicantEmail,
+      requested_display_days: requestedDisplayDays,
+      video_duration_seconds: videoDuration ?? 0,
+      file_type: file.type,
+      file_size: file.size,
+    };
+
     try {
-      const formData = new FormData();
-      formData.append("applicant_name", applicantName);
-      formData.append("applicant_type", applicantType);
-      formData.append("applicant_email", applicantEmail);
-      formData.append("requested_display_days", String(requestedDisplayDays));
-      formData.append("video_duration_seconds", String(videoDuration ?? 0));
-      formData.append("video", file);
-
-      const res = await fetch("/api/applications", {
+      // ① 入力の検証と、アップロード用の署名付きURLの発行
+      setProgressLabel("確認中...");
+      const prepareRes = await fetch("/api/applications", {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(fields),
       });
+      if (!prepareRes.ok) {
+        throw new Error(await readError(prepareRes, "申請の送信に失敗しました。"));
+      }
+      const { uploadUrl, uploadPath } = await prepareRes.json();
 
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error ?? "申請の送信に失敗しました。");
+      // ② Supabase Storage へ直接アップロード(署名付きURLのトークンで認可されるため、キーは不要)
+      setProgressLabel("アップロード中...(大きいファイルは時間がかかります)");
+      const uploadBody = new FormData();
+      uploadBody.append("cacheControl", "3600");
+      uploadBody.append("", file);
+      const uploadRes = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: { "x-upsert": "false" },
+        body: uploadBody,
+      });
+      if (!uploadRes.ok) {
+        throw new Error(
+          uploadRes.status === 413
+            ? sizeLimitMessage
+            : "ファイルのアップロードに失敗しました。通信環境を確認して、もう一度お試しください。"
+        );
+      }
+
+      // ③ サーバーでファイルの中身を確認して申請を確定
+      setProgressLabel("ファイルを確認中...");
+      const confirmRes = await fetch("/api/applications/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...fields, upload_path: uploadPath }),
+      });
+      if (!confirmRes.ok) {
+        throw new Error(await readError(confirmRes, "申請の登録に失敗しました。"));
       }
 
       setSubmitState("done");
     } catch (err) {
       setSubmitState("error");
-      setErrorMessage(err instanceof Error ? err.message : "予期しないエラーが発生しました。");
+      setErrorMessage(
+        err instanceof Error && err.message
+          ? err.message
+          : "予期しないエラーが発生しました。"
+      );
     }
   }
 
@@ -108,7 +182,7 @@ export default function ApplyPage() {
       <h1 className="text-xl font-bold">学内サイネージ掲示 申請フォーム</h1>
       <p className="mt-2 text-sm text-gray-600">
         動画は{MAX_VIDEO_DURATION_SECONDS}秒以内、画像は{IMAGE_DISPLAY_SECONDS}
-        秒間表示されます。学生会が内容を確認したうえで掲示します。
+        秒間表示されます。ファイルサイズは{formatMegabytes(maxUploadBytes)}まで(動画は MP4・WebM・MOV、画像は JPEG・PNG・WebP)。学生会が内容を確認したうえで掲示します。
       </p>
       <p className="mt-2 text-sm text-gray-600">
         誹謗中傷・政治宗教の勧誘・外部企業の商業広告は掲載できません。学生自身の小規模な創作物販売(同人誌即売会・ハンドメイド作品等)の告知は可能です。
@@ -174,7 +248,7 @@ export default function ApplyPage() {
           <input
             required
             type="file"
-            accept="video/*,image/jpeg,image/png,image/webp"
+            accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp"
             onChange={handleFileChange}
           />
         </label>
@@ -194,7 +268,7 @@ export default function ApplyPage() {
           disabled={!file || submitState === "submitting"}
           className="rounded bg-black px-4 py-2 text-white disabled:opacity-40"
         >
-          {submitState === "submitting" ? "送信中..." : "申請する"}
+          {submitState === "submitting" ? progressLabel : "申請する"}
         </button>
       </form>
     </main>
