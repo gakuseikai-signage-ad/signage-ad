@@ -44,6 +44,8 @@ export default function DisplayClient({
   // 次へ進むたびに増やす。1件だけのときも要素を作り直して再生し直し、タイマーを張り直すため
   const [playCycle, setPlayCycle] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // タイマーから最新の件数を読むため。index を 0〜件数-1 に保ち、末尾に追加されたときに再生中の項目が変わらないようにする
+  const itemCountRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -58,6 +60,7 @@ export default function DisplayClient({
         if (!res.ok) return;
         const body = await res.json();
         if (!cancelled && Array.isArray(body.items)) {
+          itemCountRef.current = body.items.length;
           setItems(body.items);
           setOrientation(body.orientation === "portrait" ? "portrait" : "landscape");
         }
@@ -112,7 +115,10 @@ export default function DisplayClient({
   const current = items[safeIndex];
 
   function advance() {
-    setCurrentIndex((prev) => prev + 1);
+    setCurrentIndex((prev) => {
+      const count = itemCountRef.current;
+      return count === 0 ? 0 : (prev + 1) % count;
+    });
     setPlayCycle((prev) => prev + 1);
   }
 
