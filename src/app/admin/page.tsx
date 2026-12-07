@@ -1,7 +1,10 @@
 import Link from "next/link";
-import { auth, signOut } from "@/auth";
+import { signOut } from "@/auth";
+import { requireAdminPage } from "@/lib/adminAuth";
+import { MAX_DISPLAY_SLOTS } from "@/lib/config";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { expireOverdueApplications } from "@/lib/expireApplications";
+import { cleanupStaleIncomingUploads } from "@/lib/uploads";
 import { Application } from "@/lib/types";
 import { formatMonthLabel, getExpiredAt, getMonthKey } from "@/lib/expiry";
 import ApplicationList from "./ApplicationList";
@@ -9,15 +12,18 @@ import DisplayingList from "./DisplayingList";
 import OrientationToggle from "./OrientationToggle";
 
 export default async function AdminPage() {
-  const session = await auth();
+  // proxy でも確認しているが、ページ側でも毎回許可リストと照合する
+  const adminEmail = await requireAdminPage("/admin");
   const supabase = createServiceRoleClient();
 
   await expireOverdueApplications(supabase);
+  await cleanupStaleIncomingUploads(supabase);
 
-  const { data: applications } = await supabase
+  const { data: applications, error: applicationsError } = await supabase
     .from("applications")
     .select("*")
     .order("created_at", { ascending: true });
+  if (applicationsError) console.error("[admin] 申請一覧の取得に失敗", applicationsError);
 
   const { data: settings } = await supabase
     .from("display_settings")
@@ -55,6 +61,11 @@ export default async function AdminPage() {
 
   return (
     <main className="mx-auto max-w-3xl p-8">
+      {applicationsError && (
+        <p className="mb-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-800">
+          申請一覧を取得できませんでした。時間をおいて再読み込みしてください。
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-bold">サイネージ申請 管理画面</h1>
         <div className="flex items-center gap-4">
@@ -79,7 +90,7 @@ export default async function AdminPage() {
             }}
           >
             <button className="text-sm text-gray-500 underline" type="submit">
-              {session?.user?.email} をログアウト
+              {adminEmail} をログアウト
             </button>
           </form>
         </div>
@@ -97,7 +108,7 @@ export default async function AdminPage() {
 
       <section className="mt-10">
         <h2 className="text-lg font-semibold">
-          表示中 ({displaying.length}件 / 上限{process.env.MAX_DISPLAY_SLOTS ?? 10}件)
+          表示中 ({displaying.length}件 / 上限{MAX_DISPLAY_SLOTS}件)
         </h2>
         <DisplayingList applications={displaying} />
       </section>

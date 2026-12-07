@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/auth";
+import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 
 export async function PUT(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.email) {
-    return NextResponse.json({ error: "認証が必要です。" }, { status: 401 });
-  }
+  const admin = await requireAdmin();
+  if (!admin.ok) return admin.response;
 
-  const { orientation } = await req.json();
+  const body = await req.json().catch(() => null);
+  const orientation =
+    body && typeof body === "object" ? (body as { orientation?: unknown }).orientation : undefined;
 
   if (orientation !== "landscape" && orientation !== "portrait") {
     return NextResponse.json({ error: "不正な向きが指定されました。" }, { status: 400 });
@@ -21,6 +21,7 @@ export async function PUT(req: NextRequest) {
     .eq("id", 1);
 
   if (error) {
+    console.error("[orientation] 更新に失敗", error);
     return NextResponse.json({ error: "更新に失敗しました。" }, { status: 500 });
   }
 

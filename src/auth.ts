@@ -1,10 +1,6 @@
 import NextAuth from "next-auth";
 import Google from "next-auth/providers/google";
-
-const allowedEmails = (process.env.ALLOWED_ADMIN_EMAILS ?? "")
-  .split(",")
-  .map((e) => e.trim().toLowerCase())
-  .filter(Boolean);
+import { isAllowedAdminEmail } from "@/lib/adminEmails";
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   providers: [
@@ -14,10 +10,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     }),
   ],
   callbacks: {
+    // 許可リストにないアカウントはサインインさせない。ページ・API 側でも毎回 requireAdmin で照合する。
     async signIn({ user }) {
-      if (!user.email) return false;
-      return allowedEmails.includes(user.email.toLowerCase());
+      return isAllowedAdminEmail(user.email);
     },
-    authorized: ({ auth }) => !!auth?.user,
   },
 });
