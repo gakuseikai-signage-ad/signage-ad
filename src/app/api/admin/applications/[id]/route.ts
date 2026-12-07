@@ -1,73 +1,44 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/auth";
+import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { promoteQueued } from "@/lib/expireApplications";
 
 export async function DELETE(
   _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const session = await auth();
-  if (!session?.user?.email) {
-    return NextResponse.json({ error: "認証が必要です。" }, { status: 401 });
-  }
+  const admin = await requireAdmin();
+  if (!admin.ok) return admin.response;
 
   const { id } = await params;
   const supabase = createServiceRoleClient();
 
-  const { data: application, error: fetchError } = await supabase
+  // 行を先に消す。ファイル削除が失敗しても、表示や管理画面から参照されない孤立ファイルが残るだけで済む
+  const { data: deleted, error: deleteError } = await supabase
     .from("applications")
-    .select("video_path, status")
+    .delete()
     .eq("id", id)
-    .single();
+    .select("video_path, status");
 
-  if (fetchError || !application) {
+  if (deleteError) {
+    console.error("[delete] 行の削除に失敗", id, deleteError);
+    return NextResponse.json({ error: "削除処理に失敗しました。" }, { status: 500 });
+  }
+  const application = deleted?.[0];
+  if (!application) {
     return NextResponse.json({ error: "申請が見つかりません。" }, { status: 404 });
   }
 
   const { error: storageError } = await supabase.storage
     .from("videos")
     .remove([application.video_path]);
-
   if (storageError) {
-    return NextResponse.json({ error: "動画ファイルの削除に失敗しました。" }, { status: 500 });
-  }
-
-  const { error: deleteError } = await supabase.from("applications").delete().eq("id", id);
-
-  if (deleteError) {
-    return NextResponse.json({ error: "削除処理に失敗しました。" }, { status: 500 });
+    console.error("[delete] ファイルの削除に失敗", application.video_path, storageError);
   }
 
   if (application.status === "displaying") {
-    const { data: nextInQueue } = await supabase
-      .from("applications")
-      .select("id")
-      .eq("status", "queued")
-      .order("reviewed_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-
-    if (nextInQueue) {
-      const { data: maxOrderRow } = await supabase
-        .from("applications")
-        .select("display_order")
-        .eq("status", "displaying")
-        .order("display_order", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const nextOrder = (maxOrderRow?.display_order ?? 0) + 1;
-
-      await supabase
-        .from("applications")
-        .update({
-          status: "displaying",
-          display_order: nextOrder,
-          displaying_started_at: new Date().toISOString(),
-        })
-        .eq("id", nextInQueue.id);
-    }
+    await promoteQueued(supabase);
   }
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, fileRemoved: !storageError });
 }

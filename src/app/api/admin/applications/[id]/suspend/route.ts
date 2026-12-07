@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/auth";
+import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
-
-const MAX_DISPLAY_SLOTS = Number(process.env.MAX_DISPLAY_SLOTS ?? 10);
+import { promoteQueued } from "@/lib/expireApplications";
 
 // 表示中の申請を即座にローテーションから外す(データは削除しない)。
 // トラブル発生時などに、学生会が完全削除より先に使う想定の緊急停止操作。
@@ -10,61 +9,32 @@ export async function POST(
   _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const session = await auth();
-  if (!session?.user?.email) {
-    return NextResponse.json({ error: "認証が必要です。" }, { status: 401 });
-  }
+  const admin = await requireAdmin();
+  if (!admin.ok) return admin.response;
 
   const { id } = await params;
   const supabase = createServiceRoleClient();
 
-  const { error } = await supabase
+  // expired_at には操作時刻を記録する
+  const { data: updated, error } = await supabase
     .from("applications")
     .update({ status: "expired", display_order: null, expired_at: new Date().toISOString() })
     .eq("id", id)
-    .eq("status", "displaying");
+    .eq("status", "displaying")
+    .select("id");
 
   if (error) {
+    console.error("[suspend] 更新に失敗", id, error);
     return NextResponse.json({ error: "取り下げ処理に失敗しました。" }, { status: 500 });
   }
-
-  const { count } = await supabase
-    .from("applications")
-    .select("id", { count: "exact", head: true })
-    .eq("status", "displaying");
-
-  const hasFreeSlot = (count ?? 0) < MAX_DISPLAY_SLOTS;
-
-  if (hasFreeSlot) {
-    const { data: nextInQueue } = await supabase
-      .from("applications")
-      .select("id")
-      .eq("status", "queued")
-      .order("reviewed_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-
-    if (nextInQueue) {
-      const { data: maxOrderRow } = await supabase
-        .from("applications")
-        .select("display_order")
-        .eq("status", "displaying")
-        .order("display_order", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const nextOrder = (maxOrderRow?.display_order ?? 0) + 1;
-
-      await supabase
-        .from("applications")
-        .update({
-          status: "displaying",
-          display_order: nextOrder,
-          displaying_started_at: new Date().toISOString(),
-        })
-        .eq("id", nextInQueue.id);
-    }
+  if (!updated || updated.length === 0) {
+    return NextResponse.json(
+      { error: "この申請は表示中ではありません。画面を更新してください。" },
+      { status: 409 }
+    );
   }
+
+  await promoteQueued(supabase);
 
   return NextResponse.json({ ok: true });
 }

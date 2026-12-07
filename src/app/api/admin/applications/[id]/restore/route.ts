@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@/auth";
+import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
-
-const MAX_DISPLAY_SLOTS = Number(process.env.MAX_DISPLAY_SLOTS ?? 10);
+import { MAX_DISPLAY_SLOTS } from "@/lib/config";
+import { countDisplaying, nextDisplayOrder } from "@/lib/expireApplications";
 
 // 期限切れ(expired)の申請を表示中または待機キューへ戻す。
 // 掲載期間は戻した時点(待機キューの場合は繰り上がった時点)から希望期間分を数え直す。
@@ -10,14 +10,12 @@ export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const session = await auth();
-  if (!session?.user?.email) {
-    return NextResponse.json({ error: "認証が必要です。" }, { status: 401 });
-  }
+  const admin = await requireAdmin();
+  if (!admin.ok) return admin.response;
 
   const { id } = await params;
-  const body = await req.json().catch(() => ({}));
-  const target = body.target;
+  const body = await req.json().catch(() => null);
+  const target = body && typeof body === "object" ? (body as { target?: unknown }).target : undefined;
   if (target !== "displaying" && target !== "queued") {
     return NextResponse.json({ error: "戻し先の指定が不正です。" }, { status: 400 });
   }
@@ -26,34 +24,29 @@ export async function POST(
   const now = new Date().toISOString();
 
   if (target === "displaying") {
-    const { count } = await supabase
-      .from("applications")
-      .select("id", { count: "exact", head: true })
-      .eq("status", "displaying");
+    const displayingCount = await countDisplaying(supabase);
+    if (displayingCount === null) {
+      return NextResponse.json({ error: "表示中の件数を取得できませんでした。" }, { status: 500 });
+    }
 
-    if ((count ?? 0) >= MAX_DISPLAY_SLOTS) {
+    if (displayingCount >= MAX_DISPLAY_SLOTS) {
       return NextResponse.json(
         { error: `表示中が上限(${MAX_DISPLAY_SLOTS}件)に達しています。待機キューに戻してください。` },
         { status: 409 }
       );
     }
 
-    const { data: maxOrderRow } = await supabase
-      .from("applications")
-      .select("display_order")
-      .eq("status", "displaying")
-      .order("display_order", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    const nextOrder = (maxOrderRow?.display_order ?? 0) + 1;
+    const nextOrder = await nextDisplayOrder(supabase);
+    if (nextOrder === null) {
+      return NextResponse.json({ error: "表示中へ戻す処理に失敗しました。" }, { status: 500 });
+    }
 
     const { data, error } = await supabase
       .from("applications")
       .update({
         status: "displaying",
         display_order: nextOrder,
-        reviewed_by: session.user.email,
+        reviewed_by: admin.email,
         reviewed_at: now,
         displaying_started_at: now,
         expired_at: null,
@@ -75,7 +68,7 @@ export async function POST(
       .update({
         status: "queued",
         display_order: null,
-        reviewed_by: session.user.email,
+        reviewed_by: admin.email,
         reviewed_at: now,
         expired_at: null,
       })
