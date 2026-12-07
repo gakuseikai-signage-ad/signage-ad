@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   IMAGE_DISPLAY_SECONDS,
   formatMegabytes,
@@ -16,6 +16,11 @@ const UNSUPPORTED_TYPE_MESSAGE =
 async function readError(res: Response, fallback: string): Promise<string> {
   const body = await res.json().catch(() => ({}));
   return typeof body.error === "string" ? body.error : fallback;
+}
+
+// ドラッグ中のものがファイルかどうか(テキスト選択やリンクのドラッグには反応しない)
+function isFileDrag(e: DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
 }
 
 export default function ApplyForm({
@@ -39,9 +44,14 @@ export default function ApplyForm({
   const [submitState, setSubmitState] = useState<SubmitState>("idle");
   const [progressLabel, setProgressLabel] = useState("送信中...");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const selected = e.target.files?.[0] ?? null;
+    selectFile(e.target.files?.[0] ?? null);
+  }
+
+  function selectFile(selected: File | null) {
     setFile(null);
     setIsImage(false);
     setVideoDuration(null);
@@ -95,6 +105,78 @@ export default function ApplyForm({
       setDurationError("ファイルを読み込めませんでした。別のファイルを試してください。");
     };
   }
+
+  // ページ全体へのドロップをファイル選択として受け付ける。枠の外に落としたときに
+  // ブラウザがファイルを開いて(ページ遷移して)入力が消えるのを防ぐ。
+  // リスナーは一度だけ登録するため、最新の選択処理と送信状態は ref 経由で参照する。
+  const selectFileRef = useRef(selectFile);
+  const dropDisabledRef = useRef(false);
+  useEffect(() => {
+    selectFileRef.current = selectFile;
+    dropDisabledRef.current = submitState === "submitting" || submitState === "done";
+  });
+
+  useEffect(() => {
+    // 子要素への出入りでも dragenter/dragleave が発生するため、回数で数えてちらつきを防ぐ
+    let dragDepth = 0;
+
+    function onDragEnter(e: DragEvent) {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      if (!dropDisabledRef.current) setIsDragging(true);
+    }
+    function onDragOver(e: DragEvent) {
+      if (!isFileDrag(e)) return;
+      // preventDefault しないとドロップ時にブラウザがファイルを開く
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = dropDisabledRef.current ? "none" : "copy";
+    }
+    function onDragLeave(e: DragEvent) {
+      if (!isFileDrag(e)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setIsDragging(false);
+    }
+    function onDrop(e: DragEvent) {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      setIsDragging(false);
+      // 送信中・送信後はドロップを無視する(ブラウザに開かせないため preventDefault はする)
+      if (dropDisabledRef.current) return;
+      const dropped = e.dataTransfer?.files?.[0];
+      if (!dropped) return;
+      // input[type=file] の表示と required の判定を合わせるため、ドロップしたファイルを input にも入れる
+      const input = fileInputRef.current;
+      if (input) {
+        try {
+          const dt = new DataTransfer();
+          dt.items.add(dropped);
+          input.files = dt.files;
+        } catch {
+          // DataTransfer を作れない古いブラウザでは input の表示だけ更新しない
+        }
+      }
+      selectFileRef.current(dropped);
+    }
+    function onDragEnd() {
+      dragDepth = 0;
+      setIsDragging(false);
+    }
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    window.addEventListener("dragend", onDragEnd);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+      window.removeEventListener("dragend", onDragEnd);
+    };
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -259,6 +341,7 @@ export default function ApplyForm({
           <span className="text-sm font-medium">掲示する動画・画像</span>
           <input
             required
+            ref={fileInputRef}
             type="file"
             accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp"
             onChange={handleFileChange}
@@ -283,6 +366,17 @@ export default function ApplyForm({
           {submitState === "submitting" ? progressLabel : "申請する"}
         </button>
       </form>
+
+      {isDragging && submitState !== "submitting" && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+        >
+          <p className="rounded-lg border-2 border-dashed border-white px-8 py-6 text-lg font-bold text-white">
+            ここにドロップしてファイルを選択
+          </p>
+        </div>
+      )}
     </main>
   );
 }
