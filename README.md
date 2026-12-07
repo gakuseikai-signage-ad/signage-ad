@@ -24,7 +24,9 @@
 | `ALLOWED_ADMIN_EMAILS` | 必須 | 管理画面に入れる Google アカウント(カンマ区切り) |
 | `NEXT_PUBLIC_SUPABASE_URL` | 必須 | Supabase プロジェクトの URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | 必須 | service_role キー。サーバー側でのみ使い、ブラウザには渡さない |
-| `RESEND_API_KEY` / `RESEND_FROM_EMAIL` | 必須 | 承認・却下メールの送信。未設定や送信失敗でも承認・却下は成立し、管理画面に「メール未送信」と出る |
+| `GMAIL_USER` / `GMAIL_APP_PASSWORD` | 必須(下の予備を使う場合を除く) | 承認・却下メールを学生会の Gmail から送る(Gmail SMTP)。アプリパスワードは16桁で、空白入りのまま貼ってもよい。未設定や送信失敗でも承認・却下は成立し、管理画面に「メール未送信」と出る |
+| `MAIL_FROM_NAME` | 任意 | 差出人の表示名(既定「学生会サイネージ」)。From は `"<表示名>" <GMAIL_USER>` |
+| `RESEND_API_KEY` / `RESEND_FROM_EMAIL` | 任意 | Gmail 未設定時の予備。`GMAIL_USER` と `GMAIL_APP_PASSWORD` の両方があれば使わない。どちらの設定も無ければメールは送らない |
 | `MAX_DISPLAY_SLOTS` | 任意 | 同時表示の上限(既定 10) |
 | `MAX_VIDEO_DURATION_SECONDS` | 任意 | 動画の尺の上限・秒(既定 30) |
 | `MAX_UPLOAD_BYTES` | 任意 | ファイルサイズの上限・バイト(既定 52428800 = 50MB)。バケットの `file_size_limit` と揃える |
@@ -43,7 +45,8 @@ anon キー(`NEXT_PUBLIC_SUPABASE_ANON_KEY`)は使っていない。上限値は
    - Supabase プロジェクトを作成し、`supabase/schema.sql` を SQL Editor で実行(テーブル・videos バケット・RLS 有効化)
    - 既存の本番環境を更新するときは `supabase/migrations-2026-12.sql` を実行する
    - Google Cloud Console で OAuth クライアント ID を発行し、リダイレクト URI に `https://<ドメイン>/api/auth/callback/google` を登録
-   - Resend でドメイン認証を行う
+   - 学生会の Google アカウントで2段階認証を有効にし、https://myaccount.google.com/apppasswords でアプリパスワードを発行して `GMAIL_APP_PASSWORD` に設定する(`GMAIL_USER` はそのアカウントのアドレス)
+   - Resend(予備)を使う場合は、Resend でドメイン認証を行う
 
 3. ローカル起動
    ```

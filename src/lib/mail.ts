@@ -1,27 +1,74 @@
+import nodemailer from "nodemailer";
 import { Resend } from "resend";
 import { rejectionReasonLabel } from "@/lib/rejectionReasons";
 import { formatDate } from "@/lib/expiry";
 
-// Resend SDK は送信失敗時に throw せず { error } を返すため、戻り値を確認する。
-// 戻り値は送信できたかどうか。失敗しても呼び出し側の承認・却下処理は成功させる。
+// 送信経路: GMAIL_USER と GMAIL_APP_PASSWORD が両方あれば Gmail SMTP、無ければ Resend(Gmail 未設定時の予備)。
+// どちらも未設定なら送らない。戻り値は送信できたかどうか。失敗しても呼び出し側の承認・却下処理は成功させる。
+// nodemailer は Node.js ランタイムが必要(呼び出し元の route は既定の Node.js ランタイムで動く)。
 async function sendMail(to: string, subject: string, lines: string[]): Promise<boolean> {
+  const text = lines.join("\n");
+  const gmailUser = process.env.GMAIL_USER?.trim();
+  // アプリパスワードは「abcd efgh ijkl mnop」のように空白入りで貼られることがあるため除去する
+  const gmailPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
+  if (gmailUser && gmailPassword) {
+    return sendViaGmail(gmailUser, gmailPassword, to, subject, text);
+  }
+  return sendViaResend(to, subject, text);
+}
+
+async function sendViaGmail(
+  user: string,
+  pass: string,
+  to: string,
+  subject: string,
+  text: string
+): Promise<boolean> {
+  const fromName = process.env.MAIL_FROM_NAME?.trim() || "学生会サイネージ";
+  try {
+    const transporter = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      auth: { user, pass },
+    });
+    await transporter.sendMail({ from: { name: fromName, address: user }, to, subject, text });
+    return true;
+  } catch (err) {
+    // err 全体には SMTP のやりとりが含まれ得るため、理由の要約だけを出す(パスワードは出さない)
+    const e = err as { name?: string; message?: string; code?: string; responseCode?: number };
+    console.error("[mail] Gmail での送信に失敗", {
+      subject,
+      name: e?.name,
+      code: e?.code,
+      responseCode: e?.responseCode,
+      message: e?.message,
+    });
+    return false;
+  }
+}
+
+// Resend SDK は送信失敗時に throw せず { error } を返すため、戻り値を確認する。
+async function sendViaResend(to: string, subject: string, text: string): Promise<boolean> {
   const apiKey = process.env.RESEND_API_KEY;
   const from = process.env.RESEND_FROM_EMAIL;
   if (!apiKey || !from) {
-    console.error("[mail] RESEND_API_KEY または RESEND_FROM_EMAIL が未設定のため送信しません");
+    console.error(
+      "[mail] GMAIL_USER / GMAIL_APP_PASSWORD も RESEND_API_KEY / RESEND_FROM_EMAIL も未設定のため送信しません"
+    );
     return false;
   }
 
   try {
     const resend = new Resend(apiKey);
-    const { error } = await resend.emails.send({ from, to, subject, text: lines.join("\n") });
+    const { error } = await resend.emails.send({ from, to, subject, text });
     if (error) {
-      console.error("[mail] 送信に失敗", { subject, name: error.name, message: error.message });
+      console.error("[mail] Resend での送信に失敗", { subject, name: error.name, message: error.message });
       return false;
     }
     return true;
   } catch (err) {
-    console.error("[mail] 送信中に例外", { subject, err });
+    console.error("[mail] Resend での送信中に例外", { subject, err });
     return false;
   }
 }
