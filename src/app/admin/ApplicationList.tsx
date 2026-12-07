@@ -4,6 +4,22 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Application } from "@/lib/types";
 import { REJECTION_REASONS } from "@/lib/rejectionReasons";
+import {
+  CONTACT_RESULT_LABEL,
+  CONTACT_SUBJECT,
+  ContactInfo,
+  buildContactMessage,
+  parseContactInfo,
+} from "@/lib/contactNotice";
+
+// 承認・却下のあと、申請者へ手で連絡するための知らせ。contact が読めなかったときは宛先だけ出す
+type ContactNotice = {
+  key: string;
+  action: "承認" | "却下";
+  applicantName: string;
+  applicantEmail: string;
+  contact: ContactInfo | null;
+};
 
 export default function ApplicationList({
   applications,
@@ -14,15 +30,31 @@ export default function ApplicationList({
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
   const [reasonByApplication, setReasonByApplication] = useState<Record<string, string>>({});
   const [errorByApplication, setErrorByApplication] = useState<Record<string, string>>({});
-  // 処理後は router.refresh() で申請が一覧から消えるため、メール未送信の知らせは一覧の外に出す
-  const [notices, setNotices] = useState<string[]>([]);
+  // 処理後は router.refresh() で申請が一覧から消えるため、連絡が必要な知らせは一覧の外に出す
+  const [notices, setNotices] = useState<ContactNotice[]>([]);
+  const [copyStateByKey, setCopyStateByKey] = useState<Record<string, "copied" | "failed">>({});
 
-  function addMailNotice(app: Application, action: "承認" | "却下", body: { mailSent?: unknown }) {
-    if (body.mailSent === false) {
-      setNotices((prev) => [
-        ...prev,
-        `「${app.applicant_name}」を${action}しましたが、メール未送信です。${app.applicant_email} へ直接連絡してください。`,
-      ]);
+  function addContactNotice(app: Application, action: "承認" | "却下", body: { contact?: unknown }) {
+    const contact = parseContactInfo(body.contact);
+    setNotices((prev) => [
+      ...prev,
+      {
+        key: `${app.id}-${Date.now()}`,
+        action,
+        applicantName: contact?.applicantName ?? app.applicant_name,
+        applicantEmail: contact?.applicantEmail ?? app.applicant_email,
+        contact,
+      },
+    ]);
+  }
+
+  async function copyMessage(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStateByKey((prev) => ({ ...prev, [key]: "copied" }));
+    } catch {
+      // 非HTTPSや権限拒否で使えないときは、下の文面を手で選択してコピーしてもらう
+      setCopyStateByKey((prev) => ({ ...prev, [key]: "failed" }));
     }
   }
 
@@ -32,7 +64,7 @@ export default function ApplicationList({
     const res = await fetch(`/api/admin/applications/${id}/approve`, { method: "POST" });
     setPendingActionId(null);
     if (res.ok) {
-      addMailNotice(app, "承認", await res.json().catch(() => ({})));
+      addContactNotice(app, "承認", await res.json().catch(() => ({})));
       router.refresh();
     } else {
       const body = await res.json().catch(() => ({}));
@@ -55,7 +87,7 @@ export default function ApplicationList({
     });
     setPendingActionId(null);
     if (res.ok) {
-      addMailNotice(app, "却下", await res.json().catch(() => ({})));
+      addContactNotice(app, "却下", await res.json().catch(() => ({})));
       router.refresh();
     } else {
       const body = await res.json().catch(() => ({}));
@@ -66,12 +98,66 @@ export default function ApplicationList({
   const noticeList =
     notices.length > 0 ? (
       <div className="mt-2 rounded border border-yellow-400 bg-yellow-50 p-3 text-sm text-yellow-900">
-        <ul className="list-disc pl-5">
-          {notices.map((n, i) => (
-            <li key={i}>{n}</li>
-          ))}
+        <p className="font-medium">申請者への連絡が必要です</p>
+        <p className="mt-1 text-xs">
+          結果は自動では届きません。下の宛先へ、文面案をもとに学生会のメールから連絡してください。
+        </p>
+        <ul className="mt-2 flex flex-col gap-3">
+          {notices.map((n) => {
+            const message = n.contact ? buildContactMessage(n.contact) : null;
+            const copyState = copyStateByKey[n.key];
+            return (
+              <li key={n.key} className="rounded border border-yellow-300 bg-white p-3">
+                <p>
+                  {n.applicantName} 様 ・{" "}
+                  {n.contact ? CONTACT_RESULT_LABEL[n.contact.result] : n.action}
+                </p>
+                <p className="mt-1">
+                  宛先: <span className="select-all font-mono">{n.applicantEmail}</span>
+                </p>
+                {n.contact && message ? (
+                  <>
+                    <p className="mt-1">
+                      件名例: <span className="select-all">{CONTACT_SUBJECT[n.contact.result]}</span>
+                    </p>
+                    <textarea
+                      readOnly
+                      value={message}
+                      rows={message.split("\n").length}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="mt-2 w-full resize-y rounded border border-gray-300 p-2 text-xs text-gray-900"
+                    />
+                    <div className="mt-1 flex items-center gap-2">
+                      <button
+                        className="rounded bg-yellow-700 px-2 py-1 text-xs text-white"
+                        onClick={() => copyMessage(n.key, message)}
+                      >
+                        文面をコピー
+                      </button>
+                      {copyState === "copied" && <span className="text-xs">コピーしました</span>}
+                      {copyState === "failed" && (
+                        <span className="text-xs">
+                          コピーできませんでした。上の文面を選択してコピーしてください
+                        </span>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-1 text-xs">
+                    文面案を作れませんでした。{n.action}したことを申請者へ直接連絡してください。
+                  </p>
+                )}
+              </li>
+            );
+          })}
         </ul>
-        <button className="mt-2 text-xs underline" onClick={() => setNotices([])}>
+        <button
+          className="mt-2 text-xs underline"
+          onClick={() => {
+            setNotices([]);
+            setCopyStateByKey({});
+          }}
+        >
           閉じる
         </button>
       </div>

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
-import { sendRejectionEmail } from "@/lib/mail";
-import { isRejectionReason } from "@/lib/rejectionReasons";
+import { isRejectionReason, rejectionReasonLabel } from "@/lib/rejectionReasons";
+import type { ContactInfo } from "@/lib/contactNotice";
 
 export async function POST(
   req: NextRequest,
@@ -32,7 +32,7 @@ export async function POST(
     })
     .eq("id", id)
     .eq("status", "pending")
-    .select("id, applicant_name, applicant_email, video_path");
+    .select("id, applicant_name, applicant_email, requested_display_days, video_path");
 
   if (error) {
     console.error("[reject] 更新に失敗", id, error);
@@ -54,11 +54,14 @@ export async function POST(
     console.error("[reject] ファイル削除に失敗", application.video_path, storageError);
   }
 
-  const mailSent = await sendRejectionEmail(
-    application.applicant_email,
-    application.applicant_name,
-    reason
-  );
+  // 結果は自動メールで送らず、担当者が手で連絡する。管理画面が宛先と文面案を出すための情報を返す
+  const contact: ContactInfo = {
+    applicantName: application.applicant_name,
+    applicantEmail: application.applicant_email,
+    requestedDisplayDays: application.requested_display_days,
+    result: "rejected",
+    rejectionReason: rejectionReasonLabel(reason),
+  };
 
-  return NextResponse.json({ ok: true, mailSent, fileRemoved: !storageError });
+  return NextResponse.json({ ok: true, contact, fileRemoved: !storageError });
 }

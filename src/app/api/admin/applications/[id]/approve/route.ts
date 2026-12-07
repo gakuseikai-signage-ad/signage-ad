@@ -3,8 +3,8 @@ import { requireAdmin } from "@/lib/adminAuth";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { MAX_DISPLAY_SLOTS } from "@/lib/config";
 import { countDisplaying, nextDisplayOrder } from "@/lib/expireApplications";
-import { getDeadline } from "@/lib/expiry";
-import { sendApprovalEmail } from "@/lib/mail";
+import { formatDate, getDeadline } from "@/lib/expiry";
+import type { ContactInfo } from "@/lib/contactNotice";
 
 export async function POST(
   _req: NextRequest,
@@ -64,17 +64,19 @@ export async function POST(
     );
   }
 
-  const mailSent = await sendApprovalEmail(
-    application.applicant_email,
-    application.applicant_name,
-    hasSlot
-      ? {
-          status: "displaying",
-          requestedDisplayDays: application.requested_display_days,
-          endsAt: getDeadline(now.toISOString(), application.requested_display_days),
-        }
-      : { status: "queued", requestedDisplayDays: application.requested_display_days }
-  );
+  // 結果は自動メールで送らず、担当者が手で連絡する。管理画面が宛先と文面案を出すための情報を返す
+  const base = {
+    applicantName: application.applicant_name,
+    applicantEmail: application.applicant_email,
+    requestedDisplayDays: application.requested_display_days,
+  };
+  const contact: ContactInfo = hasSlot
+    ? {
+        ...base,
+        result: "displaying",
+        endsAt: formatDate(getDeadline(now.toISOString(), application.requested_display_days)),
+      }
+    : { ...base, result: "queued" };
 
-  return NextResponse.json({ ok: true, status: hasSlot ? "displaying" : "queued", mailSent });
+  return NextResponse.json({ ok: true, status: hasSlot ? "displaying" : "queued", contact });
 }
