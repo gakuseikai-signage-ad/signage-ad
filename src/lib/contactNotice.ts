@@ -27,7 +27,7 @@ export function buildContactMessage(info: ContactInfo): string {
   let body: string[];
   if (info.result === "displaying") {
     body = [
-      "申請いただいた内容を承認し、本日から学内サイネージでの掲示を開始しました。",
+      "申請いただいた内容を承認し、学内サイネージでの掲示を開始しました。",
       "",
       `掲載期間: ${info.requestedDisplayDays}日間(${info.endsAt} ごろまで)`,
       "期間が過ぎると自動的に掲示を終了します。",
