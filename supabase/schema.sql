@@ -30,8 +30,13 @@ create index if not exists applications_status_idx on applications (status);
 create index if not exists applications_display_order_idx on applications (display_order);
 
 -- 動画保存用バケット(SupabaseダッシュボードまたはこのSQLで作成)
-insert into storage.buckets (id, name, public)
-values ('videos', 'videos', true)
+-- file_size_limit はアプリの MAX_UPLOAD_BYTES(既定50MB)と揃える。
+-- allowed_mime_types は署名付きURLへの直接アップロードで HTML などを置かれないための保険。
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'videos', 'videos', true, 52428800,
+  array['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime']
+)
 on conflict (id) do nothing;
 
 -- 表示設定(ディスプレイの向き)。常に id=1 の1行のみを更新して使う。
@@ -45,3 +50,9 @@ create table if not exists display_settings (
 insert into display_settings (id, orientation)
 values (1, 'landscape')
 on conflict (id) do nothing;
+
+-- RLS を有効にする(ポリシーは作らない)。
+-- アプリはサーバー側から service_role で操作し、service_role は RLS をバイパスする。
+-- anon キーで直接テーブルを読み書きされないよう、ポリシーなしで全拒否にしておく。
+alter table applications enable row level security;
+alter table display_settings enable row level security;
