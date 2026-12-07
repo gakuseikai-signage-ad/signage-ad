@@ -14,12 +14,25 @@ export default function ApplicationList({
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
   const [reasonByApplication, setReasonByApplication] = useState<Record<string, string>>({});
   const [errorByApplication, setErrorByApplication] = useState<Record<string, string>>({});
+  // 処理後は router.refresh() で申請が一覧から消えるため、メール未送信の知らせは一覧の外に出す
+  const [notices, setNotices] = useState<string[]>([]);
 
-  async function handleApprove(id: string) {
+  function addMailNotice(app: Application, action: "承認" | "却下", body: { mailSent?: unknown }) {
+    if (body.mailSent === false) {
+      setNotices((prev) => [
+        ...prev,
+        `「${app.applicant_name}」を${action}しましたが、メール未送信です。${app.applicant_email} へ直接連絡してください。`,
+      ]);
+    }
+  }
+
+  async function handleApprove(app: Application) {
+    const id = app.id;
     setPendingActionId(id);
     const res = await fetch(`/api/admin/applications/${id}/approve`, { method: "POST" });
     setPendingActionId(null);
     if (res.ok) {
+      addMailNotice(app, "承認", await res.json().catch(() => ({})));
       router.refresh();
     } else {
       const body = await res.json().catch(() => ({}));
@@ -27,7 +40,8 @@ export default function ApplicationList({
     }
   }
 
-  async function handleReject(id: string) {
+  async function handleReject(app: Application) {
+    const id = app.id;
     const reason = reasonByApplication[id];
     if (!reason) {
       setErrorByApplication((prev) => ({ ...prev, [id]: "却下理由を選択してください。" }));
@@ -41,6 +55,7 @@ export default function ApplicationList({
     });
     setPendingActionId(null);
     if (res.ok) {
+      addMailNotice(app, "却下", await res.json().catch(() => ({})));
       router.refresh();
     } else {
       const body = await res.json().catch(() => ({}));
@@ -48,11 +63,32 @@ export default function ApplicationList({
     }
   }
 
+  const noticeList =
+    notices.length > 0 ? (
+      <div className="mt-2 rounded border border-yellow-400 bg-yellow-50 p-3 text-sm text-yellow-900">
+        <ul className="list-disc pl-5">
+          {notices.map((n, i) => (
+            <li key={i}>{n}</li>
+          ))}
+        </ul>
+        <button className="mt-2 text-xs underline" onClick={() => setNotices([])}>
+          閉じる
+        </button>
+      </div>
+    ) : null;
+
   if (applications.length === 0) {
-    return <p className="mt-2 text-sm text-gray-500">未対応の申請はありません。</p>;
+    return (
+      <>
+        {noticeList}
+        <p className="mt-2 text-sm text-gray-500">未対応の申請はありません。</p>
+      </>
+    );
   }
 
   return (
+    <>
+    {noticeList}
     <ul className="mt-4 flex flex-col gap-6">
       {applications.map((app) => (
         <li key={app.id} className="rounded border p-4">
@@ -81,7 +117,7 @@ export default function ApplicationList({
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <button
-              onClick={() => handleApprove(app.id)}
+              onClick={() => handleApprove(app)}
               disabled={pendingActionId === app.id}
               className="rounded bg-green-700 px-3 py-1.5 text-sm text-white disabled:opacity-40"
             >
@@ -104,7 +140,7 @@ export default function ApplicationList({
             </select>
 
             <button
-              onClick={() => handleReject(app.id)}
+              onClick={() => handleReject(app)}
               disabled={pendingActionId === app.id}
               className="rounded bg-red-700 px-3 py-1.5 text-sm text-white disabled:opacity-40"
             >
@@ -118,5 +154,6 @@ export default function ApplicationList({
         </li>
       ))}
     </ul>
+    </>
   );
 }
