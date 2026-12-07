@@ -19,11 +19,16 @@ export const BUCKET = "videos";
 //   ① POST /api/applications          入力を検証し、incoming/<uuid> への署名付きアップロードURLを発行
 //   ② ブラウザ → Supabase Storage      署名付きURLのトークンで直接 PUT(Vercel の本文上限を回避)
 //   ③ POST /api/applications/confirm  実サイズとマジックバイトを検証し、<uuid>.<拡張子> へ移動して行を登録
-// incoming/ に残っているのは未確定のファイルだけなので、古いものは管理画面表示のついでに掃除する。
+// incoming/ に残っているのは未確定のファイルだけなので、古いものは管理画面表示と表示APIのついでに掃除する。
 export const INCOMING_PREFIX = "incoming";
 const INCOMING_PATH_PATTERN =
   /^incoming\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
-const STALE_INCOMING_MS = 24 * 60 * 60 * 1000;
+// 署名付きアップロードURLの有効期間は Supabase 側で2時間固定(storage-js の createSignedUploadUrl の説明)。
+// それに確定までの余裕1時間を足した3時間を過ぎた未確定ファイルを消す。
+const STALE_INCOMING_MS = 3 * 60 * 60 * 1000;
+// 公開の表示APIから呼ぶときの間引き間隔。サーバーレスではインスタンスごとの記録なので目安
+const CLEANUP_MIN_INTERVAL_MS = 10 * 60 * 1000;
+let lastCleanupAt = 0;
 const HEADER_BYTES = 64;
 
 export class UploadError extends Error {
@@ -147,12 +152,20 @@ async function getObjectSize(supabase: SupabaseServiceClient, path: string): Pro
   const { data: listed, error: listError } = await supabase.storage
     .from(BUCKET)
     .list(INCOMING_PREFIX, { search: name, limit: 10 });
+  // 一覧が取れない・サイズが読めないのは一時的な失敗として 500 にする(不合格扱いでファイルを消さないため)。
+  // null を返すのは「一覧は取れたがファイルが無い」ときだけ
   if (listError) {
     console.error("[upload] サイズの取得に失敗", path, error, listError);
-    return null;
+    throw new UploadError("ファイルの確認に失敗しました。時間をおいて再度お試しください。", 500);
   }
-  const size = listed?.find((o) => o.name === name)?.metadata?.size;
-  return typeof size === "number" ? size : null;
+  const found = listed?.find((o) => o.name === name);
+  if (!found) return null;
+  const size = found.metadata?.size;
+  if (typeof size !== "number") {
+    console.error("[upload] サイズが読めない", path, found.metadata);
+    throw new UploadError("ファイルの確認に失敗しました。時間をおいて再度お試しください。", 500);
+  }
+  return size;
 }
 
 // 先頭バイトだけを読む(50MB を丸ごとダウンロードしない)
@@ -231,12 +244,21 @@ export async function verifyAndFinalizeUpload(
 
     return { videoPath, mimeType };
   } catch (err) {
-    await removeQuietly(supabase, incoming.path);
+    // 検証で不合格(400/413/415)のときだけ消す。署名URL発行・先頭バイト取得・タイムアウト・移動などの
+    // 一時的な失敗(500 系や想定外の例外)ではファイルを残し、同じアップロードで再試行できるようにする。
+    // 残ったものは確定されなければ STALE_INCOMING_MS 後の掃除で消える。
+    if (err instanceof UploadError && isRejectionStatus(err.status)) {
+      await removeQuietly(supabase, incoming.path);
+    }
     throw err;
   }
 }
 
-// 確定されずに incoming/ に残ったファイル(ブラウザを閉じた等)を、24時間経ったら消す。
+function isRejectionStatus(status: number) {
+  return status === 400 || status === 413 || status === 415;
+}
+
+// 確定されずに incoming/ に残ったファイル(ブラウザを閉じた等)を、STALE_INCOMING_MS(3時間)経ったら消す。
 // 管理画面表示のついでに、1回あたり最大100件まで。
 export async function cleanupStaleIncomingUploads(supabase: SupabaseServiceClient) {
   const { data, error } = await supabase.storage.from(BUCKET).list(INCOMING_PREFIX, {
@@ -257,4 +279,18 @@ export async function cleanupStaleIncomingUploads(supabase: SupabaseServiceClien
 
   const { error: removeError } = await supabase.storage.from(BUCKET).remove(stale);
   if (removeError) console.error("[upload] 古い未確定ファイルの削除に失敗", removeError);
+}
+
+// 公開の表示API(60秒ごとのポーリング)から呼ぶ版。前回から10分たっていなければ何もしない。
+// モジュール変数での間引きなので、サーバーレスではインスタンスごとの緩い間引きになる。
+// 例外は投げない(表示APIの応答を壊さないため)。
+export async function cleanupStaleIncomingUploadsThrottled(supabase: SupabaseServiceClient) {
+  const now = Date.now();
+  if (now - lastCleanupAt < CLEANUP_MIN_INTERVAL_MS) return;
+  lastCleanupAt = now;
+  try {
+    await cleanupStaleIncomingUploads(supabase);
+  } catch (err) {
+    console.error("[upload] 未確定ファイルの掃除で例外", err);
+  }
 }

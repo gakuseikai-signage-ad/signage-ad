@@ -2,9 +2,57 @@ import { NextRequest, NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { UploadError, createIncomingUpload, parseApplicationInput } from "@/lib/uploads";
 
+// 署名付きURLの大量発行(Storage への放置ファイルの量産)を抑える、IP 単位の簡易レート制限。
+// モジュール変数の Map なので、サーバーレス(Vercel)ではインスタンスごとの緩い制限にとどまる。
+// 厳密な制限が要るなら Upstash 等の共有ストアに移す。
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_MAX_REQUESTS = 10;
+const RATE_LIMIT_MAX_KEYS = 5000; // メモリを食い続けないための上限
+const requestLog = new Map<string, number[]>();
+
+function clientIp(req: NextRequest): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  const first = forwarded?.split(",")[0]?.trim();
+  return first || req.headers.get("x-real-ip")?.trim() || "unknown";
+}
+
+// 枠内なら記録して true、超過なら false
+function takeRateLimit(ip: string, now: number): boolean {
+  const since = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (requestLog.get(ip) ?? []).filter((t) => t > since);
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    requestLog.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  requestLog.delete(ip); // 挿入順を新しくし、古いキーから捨てられるようにする
+  requestLog.set(ip, recent);
+  if (requestLog.size > RATE_LIMIT_MAX_KEYS) {
+    // 期限切れの記録を捨て、それでも多ければ古いキーから捨てる
+    for (const [key, times] of requestLog) {
+      if (times[times.length - 1] <= since) requestLog.delete(key);
+    }
+    for (const key of requestLog.keys()) {
+      if (requestLog.size <= RATE_LIMIT_MAX_KEYS) break;
+      requestLog.delete(key);
+    }
+  }
+  return true;
+}
+
 // 申請 ①: 入力を検証し、Supabase Storage へ直接アップロードするための署名付きURLを返す。
 // ファイル本体はこの API を通らない(Vercel の本文上限 約4.5MB を避けるため)。
 export async function POST(req: NextRequest) {
+  if (!takeRateLimit(clientIp(req), Date.now())) {
+    return NextResponse.json(
+      {
+        error:
+          "短い時間に申請の操作が続いたため、一時的に受付を止めています。10分ほど待ってから、もう一度お試しください。",
+      },
+      { status: 429 }
+    );
+  }
+
   const body = await req.json().catch(() => null);
 
   try {

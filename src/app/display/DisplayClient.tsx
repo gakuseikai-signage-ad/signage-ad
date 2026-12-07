@@ -18,6 +18,10 @@ const LAST_RELOAD_DATE_KEY = "display-last-reload-date";
 const TIME_ZONE = "Asia/Tokyo";
 // 動画が終わらない・止まったときの見張り。尺(上限で頭打ち)にこの秒数を足した時点で次へ進める
 const VIDEO_WATCHDOG_GRACE_SECONDS = 8;
+// 動画が再生できない(error)ときは、すぐ次へ進まずこの時間待つ。作り直し→error の高速ループを防ぐ
+const VIDEO_ERROR_DELAY_MS = 5_000;
+// 表示中の件数分を超えて失敗が続いたら、待ちを倍々に延ばす(上限)
+const VIDEO_ERROR_MAX_DELAY_MS = 60_000;
 
 // ラズパイの OS のタイムゾーン設定に依存せず、日本時間の日付と時を得る
 function nowInTokyo() {
@@ -46,6 +50,11 @@ export default function DisplayClient({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // タイマーから最新の件数を読むため。index を 0〜件数-1 に保ち、末尾に追加されたときに再生中の項目が変わらないようにする
   const itemCountRef = useRef(0);
+  // 連続で再生に失敗した回数。正常に再生できた(playing / ended)・画像を表示できたら 0 に戻す
+  const failureCountRef = useRef(0);
+  // 表示中の項目に張っているタイマー。切替時と unmount 時に effect の後始末で必ず止める
+  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -122,6 +131,37 @@ export default function DisplayClient({
     setPlayCycle((prev) => prev + 1);
   }
 
+  function clearItemTimers() {
+    if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
+    if (errorTimerRef.current !== null) clearTimeout(errorTimerRef.current);
+    watchdogRef.current = null;
+    errorTimerRef.current = null;
+  }
+
+  function markPlaybackOk() {
+    failureCountRef.current = 0;
+  }
+
+  // 再生できないときは待ってから次へ。全件が再生できない状態でも高速ループにしない
+  function handleVideoError() {
+    if (errorTimerRef.current !== null) return; // 同じ要素で重ねて error が来ても1回だけ
+    // 待ちの途中で見張りタイマーが先に進めてしまわないよう止める
+    if (watchdogRef.current !== null) {
+      clearTimeout(watchdogRef.current);
+      watchdogRef.current = null;
+    }
+    failureCountRef.current += 1;
+    const overflow = failureCountRef.current - Math.max(itemCountRef.current, 1);
+    const delay =
+      overflow <= 0
+        ? VIDEO_ERROR_DELAY_MS
+        : Math.min(VIDEO_ERROR_DELAY_MS * 2 ** overflow, VIDEO_ERROR_MAX_DELAY_MS);
+    errorTimerRef.current = setTimeout(() => {
+      errorTimerRef.current = null;
+      advance();
+    }, delay);
+  }
+
   // ポーリングで items が更新されても、表示中の項目が変わらなければタイマーをリセットしない
   useEffect(() => {
     if (!current) return;
@@ -134,12 +174,12 @@ export default function DisplayClient({
         Number.isFinite(declared) && declared > 0
           ? Math.min(declared, maxVideoDurationSeconds)
           : maxVideoDurationSeconds;
-      const watchdog = setTimeout(advance, (seconds + VIDEO_WATCHDOG_GRACE_SECONDS) * 1000);
-      return () => clearTimeout(watchdog);
+      watchdogRef.current = setTimeout(advance, (seconds + VIDEO_WATCHDOG_GRACE_SECONDS) * 1000);
+      return clearItemTimers;
     }
 
-    const timer = setTimeout(advance, current.durationSeconds * 1000);
-    return () => clearTimeout(timer);
+    watchdogRef.current = setTimeout(advance, current.durationSeconds * 1000);
+    return clearItemTimers;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [safeIndex, current?.id, playCycle]);
 
@@ -159,7 +199,13 @@ export default function DisplayClient({
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-black">
       {current.mediaType === "image" ? (
-        <img key={current.id} src={current.videoUrl} alt="" className={mediaClassName} />
+        <img
+          key={current.id}
+          src={current.videoUrl}
+          alt=""
+          onLoad={markPlaybackOk}
+          className={mediaClassName}
+        />
       ) : (
         <video
           key={`${current.id}-${playCycle}`}
@@ -168,9 +214,12 @@ export default function DisplayClient({
           autoPlay
           muted
           playsInline
-          onEnded={advance}
-          onError={advance}
-          onStalled={advance}
+          onPlaying={markPlaybackOk}
+          onEnded={() => {
+            markPlaybackOk();
+            advance();
+          }}
+          onError={handleVideoError}
           className={mediaClassName}
         />
       )}

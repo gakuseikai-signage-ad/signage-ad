@@ -39,6 +39,8 @@ export function extensionForMime(type: AllowedMimeType): string {
 const MP4_BRANDS = new Set([
   "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso8", "iso9",
   "mp41", "mp42", "avc1", "M4V ", "M4VH", "M4VP", "mmp4", "dash", "MSNV", "XAVC",
+  // 古い携帯・一部の変換ソフトが出す MP4 系(3GPP/3GPP2・MPEG-4 v1・Flash の f4v)
+  "3gp4", "3gp5", "3g2a", "mp71", "f4v ",
 ]);
 const QUICKTIME_BRANDS = new Set(["qt  "]);
 

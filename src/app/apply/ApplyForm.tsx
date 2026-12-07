@@ -146,11 +146,18 @@ export default function ApplyForm({
 
       // ③ サーバーでファイルの中身を確認して申請を確定
       setProgressLabel("ファイルを確認中...");
-      const confirmRes = await fetch("/api/applications/confirm", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...fields, upload_path: uploadPath }),
-      });
+      const confirmOnce = () =>
+        fetch("/api/applications/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...fields, upload_path: uploadPath }),
+        });
+      // 一時的な失敗(5xx・通信断)ならアップロード済みファイルはサーバーに残るので、1回だけ確定をやり直す
+      let confirmRes = await confirmOnce().catch(() => null);
+      if (!confirmRes || confirmRes.status >= 500) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        confirmRes = await confirmOnce();
+      }
       if (!confirmRes.ok) {
         throw new Error(await readError(confirmRes, "申請の登録に失敗しました。"));
       }
