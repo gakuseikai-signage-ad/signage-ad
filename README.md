@@ -67,6 +67,15 @@ anon キー(`NEXT_PUBLIC_SUPABASE_ANON_KEY`)は使っていない。上限値は
 Vercel にデプロイし、環境変数を同様に設定する。ラズパイの表示クライアントはデプロイ後の URL の `/display` を開く
 (手順は [docs/raspberry-pi-setup.md](docs/raspberry-pi-setup.md) を参照)。
 
+## MAGI(AIの一次確認)
+
+申請された動画・画像を `/api/magi/review` で一次確認する機能(管理画面のモードが「停止」の間は動かない)。環境変数の詳細は `.env.local.example` を参照。
+
+- 本番環境では `MAGI_BASE_URL` を必ず設定する(確認の関数を呼ぶ先のオリジン。例: `https://<本番ドメイン>`)。
+- 本番の Vercel プロジェクトでは、Build 時の環境変数として以下を必ず設定する(`onnxruntime-node` が Linux x64 でインストール時に CUDA バイナリを自動ダウンロードするのを止め、関数の容量上限 250MB を超えないようにするため。`.npmrc` にも同じ設定を入れているが、環境変数でも明示する):
+  - `ONNXRUNTIME_NODE_INSTALL=skip`
+  - `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`
+
 ## 運用ルール
 
 - 動画の尺: 30秒まで。画像は10秒間表示。ファイルサイズは50MBまで(MP4・WebM・MOV / JPEG・PNG・WebP)

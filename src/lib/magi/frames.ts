@@ -39,17 +39,25 @@ function ffmpegPath(): Promise<string> {
   return ffmpegPathPromise;
 }
 
-const FRAME_TIMEOUT_MS = 15_000;
+// コマ抜き出し全体の上限時間(ミリ秒)。関数の maxDuration(60秒)を食いつぶさないため
+export const EXTRACT_FRAMES_BUDGET_MS = 15_000;
 
-function runFfmpeg(bin: string, args: string[]): Promise<Buffer> {
+// 1コマあたりの上限時間(ミリ秒)
+const FRAME_TIMEOUT_MS = 10_000;
+
+function runFfmpeg(bin: string, args: string[], timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // 親プロセスの秘密情報(Supabase・Gemini・MAGI の鍵など)を子プロセスへ渡さない
+    const child = spawn(bin, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: process.env.PATH ?? "", NODE_ENV: process.env.NODE_ENV },
+    });
     const chunks: Buffer[] = [];
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error("ffmpeg が時間内に終わりませんでした"));
-    }, FRAME_TIMEOUT_MS);
+    }, timeoutMs);
     child.stdout.on("data", (c: Buffer) => chunks.push(c));
     child.stderr.on("data", (c: Buffer) => {
       // 失敗時の手がかりとして末尾だけ残す
@@ -69,6 +77,7 @@ function runFfmpeg(bin: string, args: string[]): Promise<Buffer> {
 
 // video は動画のバイト列、durationSeconds は申請時に記録した尺(ffprobe は同梱されないため)
 export async function extractFrames(video: Buffer, durationSeconds: number): Promise<Buffer[]> {
+  const deadline = Date.now() + EXTRACT_FRAMES_BUDGET_MS;
   const bin = await ffmpegPath();
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magi-"));
   const input = path.join(dir, "input");
@@ -77,25 +86,36 @@ export async function extractFrames(video: Buffer, durationSeconds: number): Pro
     const duration = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 1;
     const frames: Buffer[] = [];
     for (const p of FRAME_POSITIONS) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("ffmpeg の全体の上限時間を超えました");
+      }
       // 最後のコマは尺の端だと取れないことがあるので、少し手前にする
       const t = Math.max(0, Math.min(duration * p, duration - 0.1));
+      // -protocol_whitelist でローカルファイルとパイプ以外は開かせない(細工された動画からの外部通信を防ぐ)
       // -ss を -i の前に置くと、その位置まで速く飛べる
-      const png = await runFfmpeg(bin, [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-ss",
-        t.toFixed(2),
-        "-i",
-        input,
-        "-frames:v",
-        "1",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "pipe:1",
-      ]);
+      const png = await runFfmpeg(
+        bin,
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-protocol_whitelist",
+          "file,pipe",
+          "-ss",
+          t.toFixed(2),
+          "-i",
+          input,
+          "-frames:v",
+          "1",
+          "-f",
+          "image2pipe",
+          "-vcodec",
+          "png",
+          "pipe:1",
+        ],
+        Math.min(FRAME_TIMEOUT_MS, remaining),
+      );
       frames.push(png);
     }
     return frames;
