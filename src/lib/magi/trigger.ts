@@ -24,13 +24,21 @@ export async function triggerMagiReview(
       return;
     }
 
-    // 呼び先は MAGI_BASE_URL があればそれ、無ければ申請を受けた URL と同じオリジン
-    const base = process.env.MAGI_BASE_URL?.trim() || new URL(requestUrl).origin;
+    // 呼び先は MAGI_BASE_URL。本番では必ず設定する(受けたリクエストの Host から合言葉の送り先を決めないため)。
+    // 開発中だけ、無ければ申請を受けた URL と同じオリジンを使う
+    const configured = process.env.MAGI_BASE_URL?.trim();
+    if (!configured && process.env.VERCEL_ENV === "production") {
+      console.error("[magi] 本番で MAGI_BASE_URL が未設定のため確認を始めません", { applicationId });
+      return;
+    }
+    const base = configured || new URL(requestUrl).origin;
     const res = await fetch(new URL("/api/magi/review", base), {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-magi-secret": secret },
       body: JSON.stringify({ application_id: applicationId }),
       signal: AbortSignal.timeout(TRIGGER_TIMEOUT_MS),
+      // 転送先へ合言葉を持っていかない
+      redirect: "error",
     });
     if (!res.ok) {
       console.error("[magi] 確認の開始に失敗", { applicationId, status: res.status });

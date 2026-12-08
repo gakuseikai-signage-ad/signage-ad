@@ -8,11 +8,11 @@ import {
   parseReviewAnswer,
 } from "./prompts";
 import type { AiReviewerId, MagiProvider } from "./provider";
-import { decodeQrCodes } from "./qr";
-import { redactImage, type RedactResult } from "./redact";
+import { redactImage, terminateRedactWorker, type RedactResult } from "./redact";
 
 // MAGI の本体(DB には触らない)。画像(動画なら抜き出したコマ)を受け取り、
-// ①必ず先に隠す ②隠しきれなければAIを呼ばずに要確認 ③QRコードを照合 ④判定A・B・点検Cを同時に呼ぶ ⑤まとめる
+// ①必ず先に隠す(QRコードの照合と黒塗りもここ) ②隠しきれなければAIを呼ばずに要確認
+// ③判定A・B・点検Cを同時に呼ぶ ④まとめる
 
 export const REDACT_VERDICT = { sent: "AIへ送信", human: "担当者へ" } as const;
 export const QR_VERDICT = { none: "なし", allowed: "許可リスト内", blocked: "許可リスト外" } as const;
@@ -54,18 +54,25 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
   let aiCalls = 0;
   const budget = opts.redactBudgetMs ?? REDACT_BUDGET_MS;
 
-  // ① 隠す(コマごとに順番に。OCR の作業用スレッドは1つ)
+  // ① 隠す(コマごとに順番に。OCR の作業用スレッドは1つ)。1枚の途中でも時間の上限で打ち切る
   const t0 = Date.now();
   const redacted: RedactResult[] = [];
   let budgetExceeded = false;
   try {
     if (images.length === 0) throw new Error("確認する画像がありません");
     for (const img of images) {
-      if (Date.now() - t0 > budget) {
+      const remaining = budget - (Date.now() - t0);
+      if (remaining <= 0) {
         budgetExceeded = true;
         break;
       }
-      const r = await redactImage(img);
+      const r = await withTimeout(redactImage(img), remaining);
+      if (r === TIMED_OUT) {
+        budgetExceeded = true;
+        // 途中の OCR を止める(次の確認で作り直す)
+        await terminateRedactWorker().catch(() => {});
+        break;
+      }
       redacted.push(r);
       frameMs.push(r.ms.total);
     }
@@ -82,10 +89,6 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
     });
     return { result: "error", rows, aiCalls, frameMs };
   }
-  if (Date.now() - t0 > budget && redacted.length === images.length) {
-    // 最後のコマで上限を超えた場合も、時間が足りないので送らない
-    budgetExceeded = true;
-  }
 
   const reasons = [...new Set(redacted.flatMap((r) => r.reasons))];
   if (budgetExceeded) reasons.push("隠す処理が時間内に終わらなかった");
@@ -101,40 +104,25 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
     error: null,
   });
 
-  // ② 隠しきれないおそれがあれば、AIには何も送らない
+  // QRコードの照合の結果(読むのも塗るのも redactImage の中で済んでいる)。
+  // 記録に残すのは種類とホスト名だけ(パスやクエリ、tel: などの中身は残さない)
+  const codes = redacted.flatMap((r) => r.qr);
+  const blocked = codes.filter((c) => !c.allowed);
+  rows.push({
+    reviewer: "qr",
+    model: "jsqr",
+    verdict: codes.length === 0 ? QR_VERDICT.none : blocked.length > 0 ? QR_VERDICT.blocked : QR_VERDICT.allowed,
+    rules: [],
+    reason: blocked.length > 0 ? `許可リスト外のQRコード ${blocked.length}件` : null,
+    raw_json: { codes },
+    latency_ms: null,
+    error: null,
+  });
+
+  // ② 隠しきれないおそれ(許可リスト外のQRコードを含む)があれば、AIには何も送らない
   if (needsHuman) return { result: decideResult(rows), rows, aiCalls, frameMs };
 
-  // ③ QRコード(隠す前の画像で読む。読むのはこのサーバーの中だけ)
-  const tq = Date.now();
-  try {
-    const codes = (await Promise.all(images.map((img) => decodeQrCodes(img)))).flat();
-    const unique = [...new Map(codes.map((c) => [c.data, c])).values()];
-    const blocked = unique.filter((c) => !c.allowed);
-    rows.push({
-      reviewer: "qr",
-      model: "jsqr",
-      verdict:
-        unique.length === 0 ? QR_VERDICT.none : blocked.length > 0 ? QR_VERDICT.blocked : QR_VERDICT.allowed,
-      rules: [],
-      reason: blocked.length > 0 ? `許可リスト外のQRコード ${blocked.length}件` : null,
-      raw_json: { codes: unique.map((c) => ({ data: c.data.slice(0, 500), allowed: c.allowed })) },
-      latency_ms: Date.now() - tq,
-      error: null,
-    });
-  } catch (err) {
-    rows.push({
-      reviewer: "qr",
-      model: "jsqr",
-      verdict: null,
-      rules: [],
-      reason: null,
-      raw_json: null,
-      latency_ms: Date.now() - tq,
-      error: errorMessage(err),
-    });
-  }
-
-  // ④ 判定A・B・点検C(同じ隠した画像を渡す)
+  // ③ 判定A・B・点検C(同じ隠した画像を渡す)
   const masked = redacted.map((r) => r.masked);
   const reviewers: AiReviewerId[] = ["A", "B", "C"];
   const provider = opts.provider;
@@ -197,6 +185,8 @@ export function decideResult(rows: ReviewRow[]): MagiResult {
   const b = rows.find((r) => r.reviewer === "B");
   const c = rows.find((r) => r.reviewer === "C");
   if (a?.verdict !== REVIEW_OK || b?.verdict !== REVIEW_OK) return "needs_review";
+  // 「問題なし」なのに基準(R1〜R4)を挙げている返事は食い違っているので、要確認に倒す
+  if (a.rules.length > 0 || b.rules.length > 0) return "needs_review";
   if (c?.verdict !== DETECT_VERDICT.none) return "needs_review";
   return "clear";
 }
@@ -262,6 +252,23 @@ function redactSummary(redacted: RedactResult[], reasons: string[], budgetExceed
     reasons,
     budgetExceeded,
   };
+}
+
+const TIMED_OUT = Symbol("timed out");
+
+// 時間の上限を付けて待つ。超えたら TIMED_OUT を返す(元の処理は呼び出し側で止める)
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  // 打ち切ったあとで元の処理が失敗しても、未処理の例外にしない
+  p.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms);
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function errorMessage(err: unknown): string {

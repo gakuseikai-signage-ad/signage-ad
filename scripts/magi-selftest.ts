@@ -206,6 +206,90 @@ async function main() {
     check("QR(学外): 許可リスト外", find(r2, "qr")?.verdict === QR_VERDICT.blocked);
     check("QR(学外) → needs_review", r2.result === "needs_review");
   }
+  {
+    // 学内のQRコードも、AIに送る画像では黒く塗ってある
+    const ok = await withQr(plain, "https://www.sus.ac.jp/student/club?id=12345");
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([ok], { provider, models: MODELS });
+    const sent = calls[0]?.images[0];
+    let dark = -1;
+    if (sent) {
+      // QRコードは元の画像の (660,930)〜(980,1250)。送る画像は 614x768(約0.569倍)なので、その内側を見る
+      const s = 614 / W;
+      const { data } = await sharp(sent)
+        .extract({
+          left: Math.round(700 * s),
+          top: Math.round(970 * s),
+          width: Math.round(240 * s),
+          height: Math.round(240 * s),
+        })
+        .greyscale()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      dark = data.reduce((a, v) => a + (v < 40 ? 1 : 0), 0) / data.length;
+      fs.writeFileSync(path.join(tmp, "qr-allowed-masked.jpg"), sent);
+    }
+    check(
+      "QR(学内): AI へ送る画像ではQRコードを黒く塗った",
+      dark > 0.95,
+      `黒の割合 ${dark.toFixed(3)} ${find(r, "redact")?.reason ?? ""}`
+    );
+    check(
+      "QR(学内): 記録にパスやクエリを残さない",
+      !JSON.stringify(r.rows).match(/student|club|12345/),
+      JSON.stringify(find(r, "qr")?.raw_json)
+    );
+  }
+  for (const [name, payload] of [
+    ["学外のURL", "https://example.com/join"],
+    ["電話番号(tel:)", "tel:090-1111-2222"],
+    ["LINE の友だち追加", "https://line.me/R/ti/p/@example"],
+    ["vCard", "BEGIN:VCARD\nVERSION:3.0\nFN:Example\nTEL:090-1111-2222\nEND:VCARD"],
+  ] as const) {
+    const img = await withQr(plain, payload);
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([img], { provider, models: MODELS });
+    check(
+      `QR(${name}) → 担当者へ、AI は0回`,
+      r.result === "needs_review" && calls.length === 0 && find(r, "redact")?.verdict === REDACT_VERDICT.human,
+      find(r, "redact")?.reason ?? ""
+    );
+    check(
+      `QR(${name}): 記録に中身を残さない`,
+      !JSON.stringify(r.rows).match(/join|1111|@example|VCARD/),
+      JSON.stringify(find(r, "qr")?.raw_json)
+    );
+  }
+  check("拒否: LINE の友だち追加 URL", !isAllowedUrl("https://line.me/R/ti/p/@example"));
+  check("許可: LINE の公式ページ", isAllowedUrl("https://line.me/ja/"));
+
+  // ---- 動く画像(複数コマの WebP)は担当者へ ----
+  {
+    const second = await poster(["軽音楽部 定期ライブ", "2コマ目"]);
+    const animated = await sharp([plain, second], { join: { animated: true } }).webp().toBuffer();
+    const pages = (await sharp(animated).metadata()).pages ?? 1;
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([animated], { provider, models: MODELS });
+    check(
+      "動く WebP → 担当者へ、AI は0回",
+      pages > 1 && r.result === "needs_review" && calls.length === 0,
+      `pages=${pages}`
+    );
+  }
+
+  // ---- 時間の上限: 1枚の途中でも打ち切り、AI は呼ばない ----
+  {
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([plain], { provider, models: MODELS, redactBudgetMs: 300 });
+    check(
+      "時間切れ → needs_review、AI は0回",
+      r.result === "needs_review" && calls.length === 0 && !!find(r, "redact")?.reason?.includes("時間内"),
+      find(r, "redact")?.reason ?? ""
+    );
+    // 打ち切ったあとも、次の確認は普通に動く(OCR の作業用スレッドを作り直す)
+    const r2 = await runPipeline([plain], { provider: createFakeProvider(), models: MODELS });
+    check("時間切れのあとの確認も動く", r2.result === "clear", `result=${r2.result}`);
+  }
 
   // ---- 5. AI の失敗はすべて要確認 ----
   const failing: [string, MagiProvider][] = [
@@ -215,6 +299,16 @@ async function main() {
     [
       "形の違う JSON",
       { name: "shape", generate: async () => JSON.stringify({ verdict: "OK", rules: [], reason: "" }) },
+    ],
+    [
+      "問題なしなのに基準を挙げる",
+      {
+        name: "mismatch",
+        generate: async (req) =>
+          req.reviewer === "A"
+            ? JSON.stringify({ verdict: "問題なし", rules: ["R3"], reason: "ロゴの流用の疑い" })
+            : createFakeProvider().generate(req),
+      },
     ],
     [
       "B だけ要確認",

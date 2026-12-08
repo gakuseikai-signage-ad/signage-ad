@@ -16,21 +16,25 @@ export async function runMagiReview(applicationId: string): Promise<void> {
   const mode = await readMagiMode(supabase);
   if (mode === "off") return;
 
+  // 始める前に、まだ確認していない行だけを needs_review にして自分の番として押さえる(1回の更新で行う)。
+  // ・同じ申請で2回呼ばれても、押さえられた方だけが進む(AIの回数を無駄に使わない)
+  // ・関数が途中で止められても(60秒の上限など)、null のまま残らず「要確認」になる。終わったら結果で上書きする
   const { data: app, error } = await supabase
     .from("applications")
-    .select("id, video_path, media_type, video_duration_seconds, magi_result")
+    .update({ magi_result: "needs_review" })
     .eq("id", applicationId)
+    .is("magi_result", null)
+    .select("id, video_path, media_type, video_duration_seconds")
     .maybeSingle();
   if (error) {
     console.error("[magi] 申請の取得に失敗", { applicationId }, error.message);
     return;
   }
   if (!app) {
-    console.error("[magi] 申請が見つかりません", { applicationId });
+    // 申請が無いか、確認済み(または確認中)
+    console.log("[magi] 確認の対象外(見つからないか確認済み)", { applicationId });
     return;
   }
-  // 確認済みなら繰り返さない(AIの回数を無駄に使わないため)
-  if (app.magi_result) return;
 
   try {
     const { data: blob, error: downloadError } = await supabase.storage.from(BUCKET).download(app.video_path);

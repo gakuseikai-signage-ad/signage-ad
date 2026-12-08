@@ -4,6 +4,7 @@ import { createWorker, type Worker } from "tesseract.js";
 import os from "node:os";
 import path from "node:path";
 import { MAX_SIDE } from "./config";
+import { decodeQrCodes, type QrFinding } from "./qr";
 
 // AIに送る前に、顔をぼかし、個人情報らしき文字を黒塗りする(magi-proto/redact.js の移植)。
 // 隠しきれないおそれがある画像は needsHuman を立てる(その申請はAIに送らず担当者へ回す)。
@@ -15,6 +16,11 @@ import { MAX_SIDE } from "./config";
 const MAGI_ASSETS_DIR = path.join(process.cwd(), "magi-assets");
 const FACE_MODEL_PATH = path.join(MAGI_ASSETS_DIR, "models", "face_detection_yunet_2023mar.onnx");
 const TESSDATA_DIR = path.join(MAGI_ASSETS_DIR, "tessdata");
+
+// 検出・OCR の前に縮める長辺(大きな画像で時間切れにならないように)。AIに送るのは別に MAX_SIDE まで縮める
+const WORK_MAX_SIDE = 2000;
+// OCR 1回の時間の上限(ミリ秒)。超えたら作業用スレッドを止め、次は作り直す
+const OCR_TIMEOUT_MS = 10_000;
 
 const SIZE = 640;
 const SCORE_TH = 0.6;
@@ -46,6 +52,8 @@ export interface RedactResult {
   faces: number;
   // 黒塗りした文字の種類ごとの件数(例 { phone: 2, email: 1 })
   textKinds: Record<string, number>;
+  // 読んだQRコード(種類とホスト名だけ。中身の全体は持たない)
+  qr: { type: QrFinding["type"]; host: string | null; allowed: boolean }[];
   needsHuman: boolean;
   reasons: string[];
   ms: { face: number; ocr: number; total: number };
@@ -54,7 +62,14 @@ export interface RedactResult {
 // ---- 顔検出 (YuNet 2023mar, 入力 1x3x640x640 BGR 0-255) ----
 let facePromise: Promise<ort.InferenceSession> | undefined;
 function faceSession() {
-  facePromise ??= ort.InferenceSession.create(FACE_MODEL_PATH);
+  if (!facePromise) {
+    const p = ort.InferenceSession.create(FACE_MODEL_PATH);
+    facePromise = p;
+    // 読み込みに失敗したら、次の呼び出しで作り直す(温まったインスタンスで失敗のまま残さない)
+    p.catch(() => {
+      if (facePromise === p) facePromise = undefined;
+    });
+  }
   return facePromise;
 }
 
@@ -190,16 +205,23 @@ function normalize(t: string) {
 let workerPromise: Promise<Worker> | undefined;
 function ocrWorker() {
   // Vercel では /tmp 以外に書けないため、言語データは同梱したものを読み、キャッシュは書かない
-  workerPromise ??= createWorker(["jpn", "eng"], 1, {
-    langPath: TESSDATA_DIR,
-    cachePath: os.tmpdir(),
-    cacheMethod: "none",
-    gzip: false,
-  });
+  if (!workerPromise) {
+    const p = createWorker(["jpn", "eng"], 1, {
+      langPath: TESSDATA_DIR,
+      cachePath: os.tmpdir(),
+      cacheMethod: "none",
+      gzip: false,
+    });
+    workerPromise = p;
+    // 作れなかったら、次の呼び出しで作り直す
+    p.catch(() => {
+      if (workerPromise === p) workerPromise = undefined;
+    });
+  }
   return workerPromise;
 }
 
-// OCR の作業用スレッドを止める(確認用スクリプトの終了時に使う)
+// OCR の作業用スレッドを止める(時間切れのとき・確認用スクリプトの終了時に使う)。次の OCR で作り直す
 export async function terminateRedactWorker() {
   if (!workerPromise) return;
   const w = await workerPromise.catch(() => null);
@@ -281,7 +303,20 @@ function unrotate(h: TextHit, angle: number, W: number, H: number): TextHit {
 
 async function ocrLines(buf: Buffer): Promise<{ hits: TextHit[]; words: OcrWord[] }> {
   const worker = await ocrWorker();
-  const { data } = await worker.recognize(buf, {}, { blocks: true, text: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("OCR が時間内に終わりませんでした")), OCR_TIMEOUT_MS);
+  });
+  let data;
+  try {
+    ({ data } = await Promise.race([worker.recognize(buf, {}, { blocks: true, text: true }), timeout]));
+  } catch (err) {
+    // 止まったままの作業用スレッドを残さない
+    await terminateRedactWorker().catch(() => {});
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const hits: TextHit[] = [];
   const words: OcrWord[] = [];
   for (const block of data.blocks ?? []) {
@@ -332,18 +367,18 @@ async function ocrLines(buf: Buffer): Promise<{ hits: TextHit[]; words: OcrWord[
 // input は画像のバイト列(PNG / JPEG / WebP)。EXIF の向きを直してから処理する
 export async function redactImage(input: Buffer): Promise<RedactResult> {
   const t0 = Date.now();
-  const buf = await sharp(input).rotate().png().toBuffer();
-  const meta = await sharp(buf).metadata();
+  const inputMeta = await sharp(input).metadata();
+  // 動く WebP・APNG などは1コマ目しか確かめられないので、担当者へ回す
+  const animated = (inputMeta.pages ?? 1) > 1;
+  const raw = await sharp(input)
+    .rotate()
+    .resize(WORK_MAX_SIDE, WORK_MAX_SIDE, { fit: "inside", withoutEnlargement: true })
+    .png()
+    .toBuffer();
+  const meta = await sharp(raw).metadata();
   const W = meta.width ?? 0;
   const H = meta.height ?? 0;
   if (W < 8 || H < 8) throw new Error("画像の大きさを読み取れませんでした");
-
-  const tFace0 = Date.now();
-  const faces = await detectFaces(buf, W, H);
-  const tFace = Date.now() - tFace0;
-  const tOcr0 = Date.now();
-  const { hits, needsHuman, reasons } = await detectPiiText(buf, W, H);
-  const tOcr = Date.now() - tOcr0;
 
   const clamp = (b: { x: number; y: number; w: number; h: number }) => {
     const x = Math.min(W - 1, Math.max(0, Math.floor(b.x)));
@@ -355,6 +390,35 @@ export async function redactImage(input: Buffer): Promise<RedactResult> {
       height: Math.max(1, Math.min(H - y, Math.ceil(b.h))),
     };
   };
+  const blackBox = (b: { x: number; y: number; w: number; h: number }): OverlayOptions => {
+    const r = clamp(b);
+    return {
+      input: { create: { width: r.width, height: r.height, channels: 3, background: "#000" } },
+      left: r.left,
+      top: r.top,
+    };
+  };
+
+  // QRコードを先に読み、その範囲を黒く塗ってから顔検出・OCR にかける。
+  // 許可リスト内のものも塗る(中身をAIに読ませない。照合はこちらで済ませてある)。
+  // 先に塗るのは、QRコードの模様を OCR が「読めない英数字」と取り違えて担当者行きにしないため
+  const qrCodes = await decodeQrCodes(raw, W, H);
+  const buf =
+    qrCodes.length > 0 ? await sharp(raw).composite(qrCodes.map((c) => blackBox(c.box))).png().toBuffer() : raw;
+
+  const tFace0 = Date.now();
+  const faces = await detectFaces(buf, W, H);
+  const tFace = Date.now() - tFace0;
+  const tOcr0 = Date.now();
+  const pii = await detectPiiText(buf, W, H);
+  const hits = pii.hits;
+  const tOcr = Date.now() - tOcr0;
+  const reasons = [...pii.reasons];
+  if (animated) reasons.push("動く画像(複数コマ)");
+  const blockedQr = qrCodes.filter((c) => !c.allowed);
+  if (blockedQr.length > 0) reasons.push(`許可リスト外のQRコード ${blockedQr.length}件`);
+  const needsHuman = reasons.length > 0;
+
   const layers: OverlayOptions[] = [];
   for (const f of faces) {
     const r = clamp({ x: f.x - f.w * 0.15, y: f.y - f.h * 0.15, w: f.w * 1.3, h: f.h * 1.3 });
@@ -366,12 +430,7 @@ export async function redactImage(input: Buffer): Promise<RedactResult> {
   }
   const textKinds: Record<string, number> = {};
   for (const h of hits) {
-    const r = clamp(h);
-    layers.push({
-      input: { create: { width: r.width, height: r.height, channels: 3, background: "#000" } },
-      left: r.left,
-      top: r.top,
-    });
+    layers.push(blackBox(h));
     textKinds[h.kind] = (textKinds[h.kind] ?? 0) + 1;
   }
   // 検出は元の解像度で行い、隠したあとでAIに送る大きさ(長辺 MAX_SIDE)まで縮める。
@@ -385,6 +444,7 @@ export async function redactImage(input: Buffer): Promise<RedactResult> {
     masked,
     faces: faces.length,
     textKinds,
+    qr: qrCodes.map((c) => ({ type: c.type, host: c.host, allowed: c.allowed })),
     needsHuman,
     reasons,
     ms: { face: tFace, ocr: tOcr, total: Date.now() - t0 },

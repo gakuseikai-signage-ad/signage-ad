@@ -26,7 +26,10 @@ export default async function AdminPage() {
 
   const { data: applications, error: applicationsError } = await supabase
     .from("applications")
-    .select("*")
+    // 使う列だけを読む(MAGI の判定の列を、記録だけの間に画面のデータへ載せないため)
+    .select(
+      "id, applicant_name, applicant_email, applicant_type, video_path, video_duration_seconds, media_type, status, rejection_reason, display_order, reviewed_by, reviewed_at, requested_display_days, displaying_started_at, expired_at, created_at"
+    )
     .order("created_at", { ascending: true });
   if (applicationsError) console.error("[admin] 申請一覧の取得に失敗", applicationsError);
 
