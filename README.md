@@ -53,6 +53,7 @@ anon キー(`NEXT_PUBLIC_SUPABASE_ANON_KEY`)は使っていない。上限値は
    - Supabase プロジェクトを作成し、`supabase/schema.sql` を SQL Editor で実行(テーブル・videos バケット・RLS 有効化)。`schema.sql` は新しく作る環境用で、既存の環境には実行しない(既存の環境は下の migrations を実行する)
    - 既存の本番環境を更新するときは `supabase/migrations-2026-12.sql` を実行する
    - 0.4.0(審査結果の自動メール)に上げるときは、続けて `supabase/migrations-2026-12-notifications.sql` を実行する(`notification_logs` 表と却下メールの設定列。新しい表は自動公開されない設定のため、service_role への権限付与も含む)
+   - 0.5.0(MAGI: AIの一次確認・第1段階)に上げるときは、続けて `supabase/migrations-2026-12-magi.sql` を実行する(`ai_reviews` 表、`applications.magi_result` / `auto_approved`、`display_settings.magi_mode`。初期値は off で何も動かない)
    - Google Cloud Console で OAuth クライアント ID を発行し、リダイレクト URI に `https://<ドメイン>/api/auth/callback/google` を登録
 
 3. ローカル起動

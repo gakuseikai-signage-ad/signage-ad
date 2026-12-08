@@ -1,0 +1,269 @@
+import { REDACT_BUDGET_MS, type MagiResult, type MagiReviewer } from "./config";
+import {
+  DETECT_PROMPT,
+  DETECT_SCHEMA,
+  REVIEW_PROMPT,
+  REVIEW_SCHEMA,
+  parseDetectAnswer,
+  parseReviewAnswer,
+} from "./prompts";
+import type { AiReviewerId, MagiProvider } from "./provider";
+import { decodeQrCodes } from "./qr";
+import { redactImage, type RedactResult } from "./redact";
+
+// MAGI の本体(DB には触らない)。画像(動画なら抜き出したコマ)を受け取り、
+// ①必ず先に隠す ②隠しきれなければAIを呼ばずに要確認 ③QRコードを照合 ④判定A・B・点検Cを同時に呼ぶ ⑤まとめる
+
+export const REDACT_VERDICT = { sent: "AIへ送信", human: "担当者へ" } as const;
+export const QR_VERDICT = { none: "なし", allowed: "許可リスト内", blocked: "許可リスト外" } as const;
+export const DETECT_VERDICT = { none: "検出なし", found: "検出あり" } as const;
+export const REVIEW_OK = "問題なし";
+
+// ai_reviews の1行(application_id は保存する側で足す)
+export interface ReviewRow {
+  reviewer: MagiReviewer;
+  model: string | null;
+  verdict: string | null;
+  rules: string[];
+  reason: string | null;
+  raw_json: unknown;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface PipelineResult {
+  result: MagiResult;
+  rows: ReviewRow[];
+  // AIを呼んだ回数(隠しきれなかったときは 0 であること)
+  aiCalls: number;
+  // 隠す処理のコマごとの時間(ミリ秒)
+  frameMs: number[];
+}
+
+export interface PipelineOptions {
+  provider: MagiProvider | null;
+  models: { A: string; B: string; C: string };
+  // 隠す処理全体の時間の上限(ミリ秒)
+  redactBudgetMs?: number;
+}
+
+// images は元の画像(PNG / JPEG / WebP)。1枚以上
+export async function runPipeline(images: Buffer[], opts: PipelineOptions): Promise<PipelineResult> {
+  const rows: ReviewRow[] = [];
+  const frameMs: number[] = [];
+  let aiCalls = 0;
+  const budget = opts.redactBudgetMs ?? REDACT_BUDGET_MS;
+
+  // ① 隠す(コマごとに順番に。OCR の作業用スレッドは1つ)
+  const t0 = Date.now();
+  const redacted: RedactResult[] = [];
+  let budgetExceeded = false;
+  try {
+    if (images.length === 0) throw new Error("確認する画像がありません");
+    for (const img of images) {
+      if (Date.now() - t0 > budget) {
+        budgetExceeded = true;
+        break;
+      }
+      const r = await redactImage(img);
+      redacted.push(r);
+      frameMs.push(r.ms.total);
+    }
+  } catch (err) {
+    rows.push({
+      reviewer: "redact",
+      model: "yunet+tesseract",
+      verdict: null,
+      rules: [],
+      reason: null,
+      raw_json: redactSummary(redacted, [], budgetExceeded),
+      latency_ms: Date.now() - t0,
+      error: errorMessage(err),
+    });
+    return { result: "error", rows, aiCalls, frameMs };
+  }
+  if (Date.now() - t0 > budget && redacted.length === images.length) {
+    // 最後のコマで上限を超えた場合も、時間が足りないので送らない
+    budgetExceeded = true;
+  }
+
+  const reasons = [...new Set(redacted.flatMap((r) => r.reasons))];
+  if (budgetExceeded) reasons.push("隠す処理が時間内に終わらなかった");
+  const needsHuman = budgetExceeded || redacted.some((r) => r.needsHuman);
+  rows.push({
+    reviewer: "redact",
+    model: "yunet+tesseract",
+    verdict: needsHuman ? REDACT_VERDICT.human : REDACT_VERDICT.sent,
+    rules: [],
+    reason: reasons.length > 0 ? reasons.join(" / ") : null,
+    raw_json: redactSummary(redacted, reasons, budgetExceeded),
+    latency_ms: Date.now() - t0,
+    error: null,
+  });
+
+  // ② 隠しきれないおそれがあれば、AIには何も送らない
+  if (needsHuman) return { result: decideResult(rows), rows, aiCalls, frameMs };
+
+  // ③ QRコード(隠す前の画像で読む。読むのはこのサーバーの中だけ)
+  const tq = Date.now();
+  try {
+    const codes = (await Promise.all(images.map((img) => decodeQrCodes(img)))).flat();
+    const unique = [...new Map(codes.map((c) => [c.data, c])).values()];
+    const blocked = unique.filter((c) => !c.allowed);
+    rows.push({
+      reviewer: "qr",
+      model: "jsqr",
+      verdict:
+        unique.length === 0 ? QR_VERDICT.none : blocked.length > 0 ? QR_VERDICT.blocked : QR_VERDICT.allowed,
+      rules: [],
+      reason: blocked.length > 0 ? `許可リスト外のQRコード ${blocked.length}件` : null,
+      raw_json: { codes: unique.map((c) => ({ data: c.data.slice(0, 500), allowed: c.allowed })) },
+      latency_ms: Date.now() - tq,
+      error: null,
+    });
+  } catch (err) {
+    rows.push({
+      reviewer: "qr",
+      model: "jsqr",
+      verdict: null,
+      rules: [],
+      reason: null,
+      raw_json: null,
+      latency_ms: Date.now() - tq,
+      error: errorMessage(err),
+    });
+  }
+
+  // ④ 判定A・B・点検C(同じ隠した画像を渡す)
+  const masked = redacted.map((r) => r.masked);
+  const reviewers: AiReviewerId[] = ["A", "B", "C"];
+  const provider = opts.provider;
+  if (!provider) {
+    for (const id of reviewers) {
+      rows.push(errorRow(id, opts.models[id], "AIの呼び出し口がありません(GEMINI_API_KEY が未設定)", null));
+    }
+    return { result: decideResult(rows), rows, aiCalls, frameMs };
+  }
+
+  const settled = await Promise.allSettled(
+    reviewers.map(async (id) => {
+      const model = opts.models[id];
+      const started = Date.now();
+      aiCalls++;
+      let text: string;
+      try {
+        text = await provider.generate({
+          reviewer: id,
+          model,
+          prompt: id === "C" ? DETECT_PROMPT : REVIEW_PROMPT,
+          schema: id === "C" ? DETECT_SCHEMA : REVIEW_SCHEMA,
+          images: masked,
+        });
+      } catch (err) {
+        return errorRow(id, model, errorMessage(err), Date.now() - started);
+      }
+      const latency = Date.now() - started;
+      try {
+        return id === "C" ? detectRow(model, text, latency) : reviewRow(id, model, text, latency);
+      } catch (err) {
+        // JSON が壊れている・形が違う
+        return {
+          ...errorRow(id, model, `返事を読めません: ${errorMessage(err)}`, latency),
+          raw_json: { text: text.slice(0, 2000) },
+        };
+      }
+    })
+  );
+  settled.forEach((s, i) => {
+    rows.push(
+      s.status === "fulfilled"
+        ? s.value
+        : errorRow(reviewers[i], opts.models[reviewers[i]], errorMessage(s.reason), null)
+    );
+  });
+
+  return { result: decideResult(rows), rows, aiCalls, frameMs };
+}
+
+// まとめ: 1つでも失敗・要確認・検出・許可リスト外があれば needs_review。
+// 判定A・Bがそろって「問題なし」、点検Cが「検出なし」のときだけ clear
+export function decideResult(rows: ReviewRow[]): MagiResult {
+  if (rows.length === 0) return "needs_review";
+  if (rows.some((r) => r.error)) return "needs_review";
+  const redact = rows.find((r) => r.reviewer === "redact");
+  if (!redact || redact.verdict !== REDACT_VERDICT.sent) return "needs_review";
+  if (rows.some((r) => r.reviewer === "qr" && r.verdict === QR_VERDICT.blocked)) return "needs_review";
+  const a = rows.find((r) => r.reviewer === "A");
+  const b = rows.find((r) => r.reviewer === "B");
+  const c = rows.find((r) => r.reviewer === "C");
+  if (a?.verdict !== REVIEW_OK || b?.verdict !== REVIEW_OK) return "needs_review";
+  if (c?.verdict !== DETECT_VERDICT.none) return "needs_review";
+  return "clear";
+}
+
+function reviewRow(id: AiReviewerId, model: string, text: string, latency: number): ReviewRow {
+  const answer = parseReviewAnswer(text);
+  return {
+    reviewer: id,
+    model,
+    verdict: answer.verdict,
+    rules: answer.rules,
+    reason: answer.reason,
+    raw_json: answer,
+    latency_ms: latency,
+    error: null,
+  };
+}
+
+function detectRow(model: string, text: string, latency: number): ReviewRow {
+  const answer = parseDetectAnswer(text);
+  // 見つけたものの一覧。どれか1つでもあれば担当者へ(許可リストのURLでも、今の段階では通さない)
+  const found = [
+    ...(answer.instruction ? ["instruction"] : []),
+    ...(answer.phone ? ["phone"] : []),
+    ...(answer.address ? ["address"] : []),
+    ...(answer.urls.length > 0 ? ["url"] : []),
+    ...(answer.qr ? ["qr"] : []),
+  ];
+  return {
+    reviewer: "C",
+    model,
+    verdict: found.length > 0 ? DETECT_VERDICT.found : DETECT_VERDICT.none,
+    rules: found,
+    reason: found.length > 0 ? `見つかったもの: ${found.join(", ")}` : null,
+    raw_json: answer,
+    latency_ms: latency,
+    error: null,
+  };
+}
+
+function errorRow(id: AiReviewerId, model: string, error: string, latency: number | null): ReviewRow {
+  return {
+    reviewer: id,
+    model,
+    verdict: null,
+    rules: [],
+    reason: null,
+    raw_json: null,
+    latency_ms: latency,
+    error: error.slice(0, 1000),
+  };
+}
+
+// 隠した結果の記録。読み取った文字そのものは残さず、種類と件数だけにする
+function redactSummary(redacted: RedactResult[], reasons: string[], budgetExceeded: boolean) {
+  return {
+    frames: redacted.map((r) => ({
+      faces: r.faces,
+      textKinds: r.textKinds,
+      needsHuman: r.needsHuman,
+      ms: r.ms,
+    })),
+    reasons,
+    budgetExceeded,
+  };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

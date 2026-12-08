@@ -8,10 +8,12 @@ import { cleanupStaleIncomingUploads } from "@/lib/uploads";
 import { Application } from "@/lib/types";
 import { formatMonthLabel, getExpiredAt, getMonthKey } from "@/lib/expiry";
 import { isRejectMailEnabled, listUncertainHeldMails } from "@/lib/notify";
+import { readMagiMode } from "@/lib/magi/mode";
 import ApplicationList from "./ApplicationList";
 import DisplayingList from "./DisplayingList";
 import OrientationToggle from "./OrientationToggle";
 import RejectMailToggle from "./RejectMailToggle";
+import MagiModeToggle from "./MagiModeToggle";
 import HeldMailList, { HeldMail } from "./HeldMailList";
 
 export default async function AdminPage() {
@@ -37,6 +39,8 @@ export default async function AdminPage() {
 
   // 却下メールの設定と保留分は別に読む(移行 SQL の実行前でも、向きの設定や一覧が壊れないように)
   const rejectMailEnabled = await isRejectMailEnabled(supabase);
+  // MAGI のモードも別に読む(列が無ければ off)。記録だけ(log_only)の間は、申請一覧に判定を出さない
+  const magiMode = await readMagiMode(supabase);
   const { data: heldRows, error: heldError } = await supabase
     .from("notification_logs")
     .select("id, application_id, recipient, created_at, applications(applicant_name)")
@@ -160,6 +164,14 @@ export default async function AdminPage() {
           止めている間の却下メールは送らずに保留になります。承認のメールは常に送ります。
         </p>
         <RejectMailToggle enabled={rejectMailEnabled} />
+      </section>
+
+      <section className="mt-8">
+        <h2 className="text-lg font-semibold">MAGI(AIの一次確認)</h2>
+        <p className="mt-1 text-sm text-gray-500">
+          記録だけの間は、AIの確認結果を残すだけで、この画面には出しません。承認・却下は今までどおり担当者が行います。
+        </p>
+        <MagiModeToggle mode={magiMode} />
       </section>
 
       <section className="mt-8">

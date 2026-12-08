@@ -19,6 +19,9 @@ create table if not exists applications (
   requested_display_days integer not null default 14 check (requested_display_days between 1 and 90),
   displaying_started_at timestamptz,
   expired_at timestamptz,
+  -- MAGI(AIの一次確認)のまとめ。null は未確認
+  magi_result text check (magi_result is null or magi_result in ('clear', 'needs_review', 'error')),
+  auto_approved boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -29,6 +32,11 @@ alter table applications add column if not exists displaying_started_at timestam
 alter table applications add column if not exists expired_at timestamptz;
 alter table applications drop constraint if exists applications_status_check;
 alter table applications add constraint applications_status_check check (status in ('pending', 'displaying', 'queued', 'rejected', 'expired'));
+alter table applications add column if not exists magi_result text;
+alter table applications drop constraint if exists applications_magi_result_check;
+alter table applications add constraint applications_magi_result_check
+  check (magi_result is null or magi_result in ('clear', 'needs_review', 'error'));
+alter table applications add column if not exists auto_approved boolean not null default false;
 
 create index if not exists applications_status_idx on applications (status);
 create index if not exists applications_display_order_idx on applications (display_order);
@@ -49,12 +57,18 @@ create table if not exists display_settings (
   orientation text not null default 'landscape' check (orientation in ('landscape', 'portrait')),
   -- 却下メールを送るかどうか(false の間は送らずに notification_logs へ保留として記録する)
   reject_mail_enabled boolean not null default false,
+  -- MAGI のモード。off(停止)/ log_only(記録だけ)/ show(判定を表示)/ auto(自動承認)
+  magi_mode text not null default 'off',
   updated_at timestamptz not null default now(),
   constraint display_settings_single_row check (id = 1)
 );
 
 -- 既存環境向け: display_settings 作成済みの場合に列を追加する
 alter table display_settings add column if not exists reject_mail_enabled boolean not null default false;
+alter table display_settings add column if not exists magi_mode text not null default 'off';
+alter table display_settings drop constraint if exists display_settings_magi_mode_check;
+alter table display_settings add constraint display_settings_magi_mode_check
+  check (magi_mode in ('off', 'log_only', 'show', 'auto'));
 
 insert into display_settings (id, orientation)
 values (1, 'landscape')
@@ -90,8 +104,29 @@ create index if not exists notification_logs_held_idx on notification_logs (crea
 create index if not exists notification_logs_sending_idx on notification_logs (resolved_at)
   where status = 'held' and resolution = 'sending';
 
+-- MAGI(AIの一次確認)の判定ごとの記録。1判定1行。
+-- reviewer: A・B(判定)/ C(点検)/ qr(QRコードの照合)/ redact(個人情報を隠した結果。読み取った文字そのものは残さない)
+create table if not exists ai_reviews (
+  id uuid primary key default gen_random_uuid(),
+  application_id uuid not null constraint ai_reviews_application_id_fkey
+    references applications(id) on delete cascade,
+  reviewer text not null constraint ai_reviews_reviewer_check
+    check (reviewer in ('A', 'B', 'C', 'qr', 'redact')),
+  model text,
+  verdict text,
+  rules text[] not null default '{}',
+  reason text,
+  raw_json jsonb,
+  latency_ms integer,
+  error text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists ai_reviews_application_id_idx on ai_reviews (application_id);
+
 -- 新しい表を API に自動公開しない設定のプロジェクトでは権限が付かないため、service_role に明示的に付ける
 grant select, insert, update on public.notification_logs to service_role;
+grant select, insert on public.ai_reviews to service_role;
 
 -- RLS を有効にする(ポリシーは作らない)。
 -- アプリはサーバー側から service_role で操作し、service_role は RLS をバイパスする。
@@ -99,3 +134,4 @@ grant select, insert, update on public.notification_logs to service_role;
 alter table applications enable row level security;
 alter table display_settings enable row level security;
 alter table notification_logs enable row level security;
+alter table ai_reviews enable row level security;

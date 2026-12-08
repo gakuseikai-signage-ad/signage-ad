@@ -1,0 +1,88 @@
+import { createServiceRoleClient } from "@/lib/supabase/server";
+import { BUCKET } from "@/lib/uploads";
+import { magiModels } from "./config";
+import { extractFrames } from "./frames";
+import { readMagiMode } from "./mode";
+import { runPipeline, type ReviewRow } from "./pipeline";
+import { createProviderFromEnv } from "./provider";
+
+// 1件の申請を MAGI で確認し、ai_reviews と applications.magi_result に記録する。
+// この段階(log_only)では記録だけ。承認・却下・表示には何も影響させない。
+// 申請者の氏名・メールアドレスは読まない(AIにも記録にも渡らない)
+
+export async function runMagiReview(applicationId: string): Promise<void> {
+  const supabase = createServiceRoleClient();
+
+  const mode = await readMagiMode(supabase);
+  if (mode === "off") return;
+
+  const { data: app, error } = await supabase
+    .from("applications")
+    .select("id, video_path, media_type, video_duration_seconds, magi_result")
+    .eq("id", applicationId)
+    .maybeSingle();
+  if (error) {
+    console.error("[magi] 申請の取得に失敗", { applicationId }, error.message);
+    return;
+  }
+  if (!app) {
+    console.error("[magi] 申請が見つかりません", { applicationId });
+    return;
+  }
+  // 確認済みなら繰り返さない(AIの回数を無駄に使わないため)
+  if (app.magi_result) return;
+
+  try {
+    const { data: blob, error: downloadError } = await supabase.storage.from(BUCKET).download(app.video_path);
+    if (downloadError || !blob) throw new Error(`ファイルの取得に失敗: ${downloadError?.message ?? "空"}`);
+    const media = Buffer.from(await blob.arrayBuffer());
+
+    const images =
+      app.media_type === "video" ? await extractFrames(media, Number(app.video_duration_seconds)) : [media];
+
+    const outcome = await runPipeline(images, {
+      provider: createProviderFromEnv(),
+      models: magiModels(),
+    });
+    await saveResult(supabase, applicationId, outcome.result, outcome.rows);
+    console.log("[magi] 確認結果", {
+      applicationId,
+      result: outcome.result,
+      aiCalls: outcome.aiCalls,
+      frameMs: outcome.frameMs,
+      reasons: outcome.rows.filter((r) => r.reason || r.error).map((r) => `${r.reviewer}: ${r.error ?? r.reason}`),
+    });
+  } catch (err) {
+    // 素材の取得・コマの抜き出しなどで止まった。AIには何も送っていない
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[magi] 確認中に例外", { applicationId }, message);
+    await saveResult(supabase, applicationId, "error", [
+      {
+        reviewer: "redact",
+        model: null,
+        verdict: null,
+        rules: [],
+        reason: null,
+        raw_json: null,
+        latency_ms: null,
+        error: message.slice(0, 1000),
+      },
+    ]);
+  }
+}
+
+async function saveResult(
+  supabase: ReturnType<typeof createServiceRoleClient>,
+  applicationId: string,
+  result: "clear" | "needs_review" | "error",
+  rows: ReviewRow[]
+) {
+  if (rows.length > 0) {
+    const { error } = await supabase
+      .from("ai_reviews")
+      .insert(rows.map((r) => ({ ...r, application_id: applicationId })));
+    if (error) console.error("[magi] ai_reviews の保存に失敗", { applicationId }, error.message);
+  }
+  const { error } = await supabase.from("applications").update({ magi_result: result }).eq("id", applicationId);
+  if (error) console.error("[magi] magi_result の保存に失敗", { applicationId }, error.message);
+}

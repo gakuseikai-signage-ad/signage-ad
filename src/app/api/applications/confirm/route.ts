@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { triggerMagiReview } from "@/lib/magi/trigger";
 import { mediaCategory } from "@/lib/media";
 import {
   BUCKET,
@@ -45,7 +46,7 @@ export async function POST(req: NextRequest) {
     const { videoPath, mimeType } = finalized;
     const mediaType = mediaCategory(mimeType);
 
-    const { error: insertError } = await supabase.from("applications").insert({
+    const { data: inserted, error: insertError } = await supabase.from("applications").insert({
       applicant_name: input.applicantName,
       applicant_type: input.applicantType,
       applicant_email: input.applicantEmail,
@@ -54,7 +55,7 @@ export async function POST(req: NextRequest) {
       media_type: mediaType,
       requested_display_days: input.requestedDisplayDays,
       status: "pending",
-    });
+    }).select("id").single();
 
     if (insertError) {
       console.error("[applications/confirm] 登録に失敗", insertError);
@@ -71,6 +72,14 @@ export async function POST(req: NextRequest) {
         );
       }
       return NextResponse.json({ error: "申請の登録に失敗しました。" }, { status: 500 });
+    }
+
+    // MAGI(AIの一次確認): レスポンスのあとで別の関数に頼む。モードが off なら何もしない。
+    // 失敗しても申請の受け付けには影響させない
+    const applicationId = inserted?.id;
+    if (typeof applicationId === "string") {
+      const requestUrl = req.url;
+      after(() => triggerMagiReview(supabase, applicationId, requestUrl));
     }
 
     return NextResponse.json({ ok: true });
