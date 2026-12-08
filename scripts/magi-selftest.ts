@@ -268,6 +268,50 @@ async function main() {
     check("動画: AI に渡すのは隠した4コマ", calls.length === 3 && calls.every((c) => c.images.length === 4));
   }
 
+  // ---- 7. 連絡先入りの動画: どのコマも塗ってから送る ----
+  {
+    const contact = await poster([
+      "写真部 合同展",
+      "問い合わせ: 090-1234-5678",
+      "mail: photo.club@example.com",
+      "代表 t188888",
+    ]);
+    const pngPath = path.join(tmp, "contact.png");
+    const mp4Path = path.join(tmp, "contact.mp4");
+    fs.writeFileSync(pngPath, contact);
+    execFileSync(ffmpegInstaller.path, [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-loop", "1", "-i", pngPath, "-t", "4", "-r", "10",
+      "-pix_fmt", "yuv420p", mp4Path,
+    ]);
+    const frames = await extractFrames(fs.readFileSync(mp4Path), 4);
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline(frames, { provider, models: MODELS });
+    log("連絡先入りの動画(4コマ)", r);
+    const redact = find(r, "redact");
+    const perFrame = (redact?.raw_json as { frames: { textKinds: Record<string, number> }[] }).frames;
+    check(
+      "連絡先入りの動画: どのコマも電話とメールを塗った",
+      perFrame.length === 4 &&
+        perFrame.every(
+          (f) =>
+            (f.textKinds.phone ?? 0) + (f.textKinds.digits ?? 0) > 0 &&
+            (f.textKinds.email ?? 0) + (f.textKinds.emailish ?? 0) > 0
+        ),
+      perFrame.map((f) => Object.keys(f.textKinds).join("+")).join(" / ")
+    );
+    check(
+      "連絡先入りの動画: 隠したうえで AI へ(1判定1回で4コマ)",
+      redact?.verdict === REDACT_VERDICT.sent && calls.length === 3 && calls.every((c) => c.images.length === 4),
+      redact?.reason ?? ""
+    );
+    check(
+      "連絡先入りの動画: 記録に読み取った文字が残らない",
+      !JSON.stringify(r.rows).match(/1234|5678|photo\.club|188888/)
+    );
+    if (calls[0]) fs.writeFileSync(path.join(tmp, "contact-video-frame-masked.jpg"), calls[0].images[0]);
+  }
+
   console.log("\n--- 隠す処理の時間(コマごと、このPC) ---");
   for (const t of timings) console.log(t);
   console.log(`\n一時フォルダ: ${tmp}`);

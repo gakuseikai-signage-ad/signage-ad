@@ -55,7 +55,7 @@ export const MAX_SIDE = 768;
 export const FRAME_POSITIONS = [0.1, 0.4, 0.7, 0.95];
 
 // 隠す処理全体の時間の上限(ミリ秒)。超えたらAIに送らず担当者へ回す(関数の maxDuration 60秒に収めるため)
-export const REDACT_BUDGET_MS = 35_000;
+export const REDACT_BUDGET_MS = 25_000;
 
 // 1回のAI呼び出しの時間の上限(ミリ秒)
 export const AI_TIMEOUT_MS = 20_000;

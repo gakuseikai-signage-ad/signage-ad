@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import { FRAME_POSITIONS } from "./config";
 
 // 動画から数コマを PNG で抜き出す。Gemini には動画を丸ごと渡さず、このコマ(を隠したもの)だけを渡す
@@ -14,6 +13,9 @@ let ffmpegPathPromise: Promise<string> | undefined;
 // 実行できなければ一時フォルダへ写して権限を付けたものを使う
 function ffmpegPath(): Promise<string> {
   ffmpegPathPromise ??= (async () => {
+    // 必要になったときに読む(このパッケージは実行ファイルが見つからないと読み込みで例外を出すため、
+    // 先頭で読むと画像の確認まで止まる。ここで読めば、失敗は動画の申請の error として記録される)
+    const { default: ffmpegInstaller } = await import("@ffmpeg-installer/ffmpeg");
     const original = ffmpegInstaller.path;
     if (process.platform === "win32") return original;
     try {
