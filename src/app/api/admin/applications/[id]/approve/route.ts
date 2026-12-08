@@ -5,6 +5,10 @@ import { MAX_DISPLAY_SLOTS } from "@/lib/config";
 import { countDisplaying, nextDisplayOrder } from "@/lib/expireApplications";
 import { formatDate, getDeadline } from "@/lib/expiry";
 import type { ContactInfo } from "@/lib/contactNotice";
+import { notifyApplicant } from "@/lib/notify";
+
+// 申請者へのメール送信(notify.ts で約15秒が上限)を待つため、実行時間を延ばす
+export const maxDuration = 30;
 
 export async function POST(
   _req: NextRequest,
@@ -64,19 +68,26 @@ export async function POST(
     );
   }
 
-  // 結果は自動メールで送らず、担当者が手で連絡する。管理画面が宛先と文面案を出すための情報を返す
+  // 承認の確定後に申請者へメールで知らせる。送れなくても承認は取り消さない。
+  // 送れなかったときに管理画面が手動連絡用の宛先と文面を出せるよう、contact も返す
   const base = {
     applicantName: application.applicant_name,
     applicantEmail: application.applicant_email,
     requestedDisplayDays: application.requested_display_days,
   };
+  const endsAt = getDeadline(now.toISOString(), application.requested_display_days);
   const contact: ContactInfo = hasSlot
-    ? {
-        ...base,
-        result: "displaying",
-        endsAt: formatDate(getDeadline(now.toISOString(), application.requested_display_days)),
-      }
+    ? { ...base, result: "displaying", endsAt: formatDate(endsAt) }
     : { ...base, result: "queued" };
 
-  return NextResponse.json({ ok: true, status: hasSlot ? "displaying" : "queued", contact });
+  const mail = await notifyApplicant(supabase, {
+    applicationId: application.id,
+    kind: "approved",
+    to: application.applicant_email,
+    applicantName: application.applicant_name,
+    requestedDisplayDays: application.requested_display_days,
+    ...(hasSlot ? { status: "displaying" as const, endsAt } : { status: "queued" as const }),
+  });
+
+  return NextResponse.json({ ok: true, status: hasSlot ? "displaying" : "queued", contact, mail });
 }

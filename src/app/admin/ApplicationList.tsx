@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Application } from "@/lib/types";
-import { REJECTION_REASONS } from "@/lib/rejectionReasons";
+import { MAX_REJECTION_REASON_LENGTH } from "@/lib/rejectionReasons";
 import {
   CONTACT_RESULT_LABEL,
   CONTACT_SUBJECT,
@@ -12,13 +12,65 @@ import {
   parseContactInfo,
 } from "@/lib/contactNotice";
 
-// 承認・却下のあと、申請者へ手で連絡するための知らせ。contact が読めなかったときは宛先だけ出す
+// 自動メールの結果(API の mail)。読めなかったときは null(送れたか分からないので手動連絡を促す)
+// uncertain: 送信が途中で切れた(届いている可能性がある)
+type MailResult = {
+  status: "sent" | "failed" | "skipped" | "held";
+  error?: string;
+  uncertain?: boolean;
+};
+
+function parseMailResult(value: unknown): MailResult | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  if (v.status !== "sent" && v.status !== "failed" && v.status !== "skipped" && v.status !== "held") {
+    return null;
+  }
+  return {
+    status: v.status,
+    error: typeof v.error === "string" ? v.error : undefined,
+    uncertain: v.uncertain === true,
+  };
+}
+
+// 名前に URL やドメインのような文字列が入っている申請(結果メールに名前が載るため、なりすまし送信に使われ得る)。
+// 全角の「ｗｗｗ．」なども拾うよう NFKC で正規化してから見る。「J.Smith」のような名前も当たるが、目視の注意喚起なので許容する
+const URL_LIKE_PATTERN = /https?:|www\.|[a-z0-9-]+\.[a-z]{2,}/i;
+
+function hasUrlLikeName(name: string): boolean {
+  return URL_LIKE_PATTERN.test(name.normalize("NFKC"));
+}
+
+const UNKNOWN_RESULT_MESSAGE = "結果が分かりません。画面を更新して状態を確認してください";
+
+// API を呼び、JSON の本文を返す。通信の失敗・5xx・JSON でない応答は unknown(処理されたか分からない)とする
+async function postAdminAction(
+  url: string,
+  init: RequestInit
+): Promise<{ kind: "unknown" } | { kind: "done"; ok: boolean; body: Record<string, unknown> }> {
+  let res: Response;
+  try {
+    res = await fetch(url, { method: "POST", ...init });
+  } catch {
+    return { kind: "unknown" };
+  }
+  if (res.status >= 500) return { kind: "unknown" };
+  const body: unknown = await res.json().catch(() => null);
+  if (!body || typeof body !== "object") return { kind: "unknown" };
+  return { kind: "done", ok: res.ok, body: body as Record<string, unknown> };
+}
+
+// 承認・却下のあとの知らせ。メールを送れなかったときは、手で連絡するための宛先と文面を出す。
+// contact が読めなかったときは宛先だけ出す
 type ContactNotice = {
   key: string;
   action: "承認" | "却下";
   applicantName: string;
   applicantEmail: string;
   contact: ContactInfo | null;
+  mail: MailResult | null;
+  // 応答を読めず、処理されたかどうか分からない
+  unknown?: boolean;
 };
 
 export default function ApplicationList({
@@ -30,12 +82,17 @@ export default function ApplicationList({
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
   const [reasonByApplication, setReasonByApplication] = useState<Record<string, string>>({});
   const [errorByApplication, setErrorByApplication] = useState<Record<string, string>>({});
-  // 処理後は router.refresh() で申請が一覧から消えるため、連絡が必要な知らせは一覧の外に出す
+  // 処理後は router.refresh() で申請が一覧から消えるため、連絡の結果の知らせは一覧の外に出す
   const [notices, setNotices] = useState<ContactNotice[]>([]);
   const [copyStateByKey, setCopyStateByKey] = useState<Record<string, "copied" | "failed">>({});
 
-  function addContactNotice(app: Application, action: "承認" | "却下", body: { contact?: unknown }) {
+  function addContactNotice(
+    app: Application,
+    action: "承認" | "却下",
+    body: { contact?: unknown; mail?: unknown }
+  ) {
     const contact = parseContactInfo(body.contact);
+    const mail = parseMailResult(body.mail);
     setNotices((prev) => [
       ...prev,
       {
@@ -44,6 +101,7 @@ export default function ApplicationList({
         applicantName: contact?.applicantName ?? app.applicant_name,
         applicantEmail: contact?.applicantEmail ?? app.applicant_email,
         contact,
+        mail,
       },
     ]);
   }
@@ -58,74 +116,127 @@ export default function ApplicationList({
     }
   }
 
-  async function handleApprove(app: Application) {
+  // 処理されたか分からないときは、一覧の外に知らせを出してから画面を更新する(行が消えても読めるように)
+  function addUnknownNotice(app: Application, action: "承認" | "却下") {
+    setNotices((prev) => [
+      ...prev,
+      {
+        key: `${app.id}-${Date.now()}`,
+        action,
+        applicantName: app.applicant_name,
+        applicantEmail: app.applicant_email,
+        contact: null,
+        mail: null,
+        unknown: true,
+      },
+    ]);
+    router.refresh();
+  }
+
+  async function runAction(app: Application, action: "承認" | "却下", url: string, init: RequestInit) {
     const id = app.id;
     setPendingActionId(id);
-    const res = await fetch(`/api/admin/applications/${id}/approve`, { method: "POST" });
-    setPendingActionId(null);
-    if (res.ok) {
-      addContactNotice(app, "承認", await res.json().catch(() => ({})));
-      router.refresh();
-    } else {
-      const body = await res.json().catch(() => ({}));
-      setErrorByApplication((prev) => ({ ...prev, [id]: body.error ?? "承認に失敗しました。" }));
+    setErrorByApplication((prev) => ({ ...prev, [id]: "" }));
+    try {
+      const result = await postAdminAction(url, init);
+      if (result.kind === "unknown") {
+        addUnknownNotice(app, action);
+      } else if (result.ok) {
+        addContactNotice(app, action, result.body);
+        router.refresh();
+      } else {
+        const message = typeof result.body.error === "string" ? result.body.error : `${action}に失敗しました。`;
+        setErrorByApplication((prev) => ({ ...prev, [id]: message }));
+      }
+    } finally {
+      setPendingActionId(null);
     }
+  }
+
+  async function handleApprove(app: Application) {
+    await runAction(app, "承認", `/api/admin/applications/${app.id}/approve`, {});
   }
 
   async function handleReject(app: Application) {
     const id = app.id;
-    const reason = reasonByApplication[id];
+    const reason = (reasonByApplication[id] ?? "").trim();
     if (!reason) {
-      setErrorByApplication((prev) => ({ ...prev, [id]: "却下理由を選択してください。" }));
+      setErrorByApplication((prev) => ({ ...prev, [id]: "却下理由を入力してください。" }));
       return;
     }
-    setPendingActionId(id);
-    const res = await fetch(`/api/admin/applications/${id}/reject`, {
-      method: "POST",
+    await runAction(app, "却下", `/api/admin/applications/${id}/reject`, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ reason }),
     });
-    setPendingActionId(null);
-    if (res.ok) {
-      addContactNotice(app, "却下", await res.json().catch(() => ({})));
-      router.refresh();
-    } else {
-      const body = await res.json().catch(() => ({}));
-      setErrorByApplication((prev) => ({ ...prev, [id]: body.error ?? "却下に失敗しました。" }));
-    }
   }
 
   const noticeList =
     notices.length > 0 ? (
-      <div className="mt-2 rounded border border-yellow-400 bg-yellow-50 p-3 text-sm text-yellow-900">
-        <p className="font-medium">申請者への連絡が必要です</p>
-        <p className="mt-1 text-xs">
-          結果は自動では届きません。下の宛先へ、文面案をもとに学生会のメールから連絡してください。
-        </p>
+      <div className="mt-2 rounded border border-gray-300 bg-gray-50 p-3 text-sm text-gray-900">
+        <p className="font-medium">申請者への連絡</p>
         <ul className="mt-2 flex flex-col gap-3">
           {notices.map((n) => {
             const message = n.contact ? buildContactMessage(n.contact) : null;
             const copyState = copyStateByKey[n.key];
+            const label = n.contact ? CONTACT_RESULT_LABEL[n.contact.result] : n.action;
+            if (n.unknown) {
+              return (
+                <li key={n.key} className="rounded border border-yellow-400 bg-yellow-50 p-3 text-yellow-900">
+                  {n.applicantName} 様 ・ {n.action}
+                  <p className="mt-1 font-medium">{UNKNOWN_RESULT_MESSAGE}</p>
+                  <p className="mt-1">
+                    宛先: <span className="select-all font-mono">{n.applicantEmail}</span>
+                  </p>
+                </li>
+              );
+            }
+            if (n.mail?.status === "sent") {
+              return (
+                <li key={n.key} className="rounded border border-green-300 bg-green-50 p-3 text-green-900">
+                  {n.applicantName} 様 ・ {label}
+                  <p className="mt-1">
+                    申請者へ結果をメールで送りました(
+                    <span className="select-all font-mono">{n.applicantEmail}</span>)
+                  </p>
+                </li>
+              );
+            }
+            if (n.mail?.status === "held") {
+              // 保留分はあとでまとめて送るため、手動連絡の文面は出さない(二重連絡を避ける)
+              return (
+                <li key={n.key} className="rounded border border-blue-300 bg-blue-50 p-3 text-blue-900">
+                  {n.applicantName} 様 ・ {label}
+                  <p className="mt-1">
+                    却下メールは保留中です(送信停止中)。下の「保留中の却下メール」からまとめて送るか、却下を取り消せます。
+                  </p>
+                </li>
+              );
+            }
             return (
-              <li key={n.key} className="rounded border border-yellow-300 bg-white p-3">
+              <li key={n.key} className="rounded border border-yellow-400 bg-yellow-50 p-3 text-yellow-900">
                 <p>
-                  {n.applicantName} 様 ・{" "}
-                  {n.contact ? CONTACT_RESULT_LABEL[n.contact.result] : n.action}
+                  {n.applicantName} 様 ・ {label}
                 </p>
+                <p className="mt-1 font-medium">
+                  {n.mail?.uncertain
+                    ? "メールが届いている可能性があります。申請者に確認のうえ必要なら手動連絡してください"
+                    : "メールを送れませんでした。下の文面で手動連絡してください"}
+                </p>
+                {n.mail?.error && <p className="mt-1 text-xs">理由: {n.mail.error}</p>}
                 <p className="mt-1">
                   宛先: <span className="select-all font-mono">{n.applicantEmail}</span>
                 </p>
                 {n.contact && message ? (
                   <>
                     <p className="mt-1">
-                      件名例: <span className="select-all">{CONTACT_SUBJECT[n.contact.result]}</span>
+                      件名: <span className="select-all">{CONTACT_SUBJECT[n.contact.result]}</span>
                     </p>
                     <textarea
                       readOnly
                       value={message}
                       rows={message.split("\n").length}
                       onFocus={(e) => e.currentTarget.select()}
-                      className="mt-2 w-full resize-y rounded border border-gray-300 p-2 text-xs text-gray-900"
+                      className="mt-2 w-full resize-y rounded border border-gray-300 bg-white p-2 text-xs text-gray-900"
                     />
                     <div className="mt-1 flex items-center gap-2">
                       <button
@@ -144,7 +255,7 @@ export default function ApplicationList({
                   </>
                 ) : (
                   <p className="mt-1 text-xs">
-                    文面案を作れませんでした。{n.action}したことを申請者へ直接連絡してください。
+                    文面を作れませんでした。{n.action}したことを申請者へ直接連絡してください。
                   </p>
                 )}
               </li>
@@ -192,6 +303,11 @@ export default function ApplicationList({
               <p className="font-medium">
                 {app.applicant_name}({app.applicant_type === "group" ? "サークル・部活動" : "個人"})
               </p>
+              {hasUrlLikeName(app.applicant_name) && (
+                <p className="mt-1 inline-block rounded border border-orange-400 bg-orange-50 px-2 py-0.5 text-xs text-orange-900">
+                  名前にURLのような文字列があります(なりすまし送信に注意)
+                </p>
+              )}
               <p className="text-gray-500">{app.applicant_email}</p>
               <p className="text-gray-500">
                 {app.media_type === "image"
@@ -210,20 +326,18 @@ export default function ApplicationList({
               承認
             </button>
 
-            <select
-              className="rounded border px-2 py-1.5 text-sm"
-              value={reasonByApplication[app.id] ?? ""}
-              onChange={(e) =>
-                setReasonByApplication((prev) => ({ ...prev, [app.id]: e.target.value }))
-              }
-            >
-              <option value="">却下理由を選択...</option>
-              {REJECTION_REASONS.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.label}
-                </option>
-              ))}
-            </select>
+            <label className="flex w-full flex-col gap-1 text-sm">
+              却下理由(申請者へのメールにそのまま載ります)
+              <textarea
+                className="rounded border px-2 py-1.5 text-sm"
+                rows={3}
+                maxLength={MAX_REJECTION_REASON_LENGTH}
+                value={reasonByApplication[app.id] ?? ""}
+                onChange={(e) =>
+                  setReasonByApplication((prev) => ({ ...prev, [app.id]: e.target.value }))
+                }
+              />
+            </label>
 
             <button
               onClick={() => handleReject(app)}

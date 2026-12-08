@@ -265,7 +265,7 @@ export default function ApplyForm({
       <main className="mx-auto max-w-lg p-8">
         <h1 className="text-xl font-bold">申請を受け付けました</h1>
         <p className="mt-4 text-sm text-gray-600">
-          学生会が内容を確認します。審査の結果は、学生会から入力いただいたメールアドレスへご連絡します。
+          学生会が内容を確認します。審査の結果は、入力いただいたメールアドレスへメールで自動的にお送りします(送信元は学生会の Gmail です)。届かない場合は、迷惑メールフォルダもご確認ください。
         </p>
       </main>
     );

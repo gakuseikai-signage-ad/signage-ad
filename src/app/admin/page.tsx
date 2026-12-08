@@ -7,9 +7,12 @@ import { expireOverdueApplications } from "@/lib/expireApplications";
 import { cleanupStaleIncomingUploads } from "@/lib/uploads";
 import { Application } from "@/lib/types";
 import { formatMonthLabel, getExpiredAt, getMonthKey } from "@/lib/expiry";
+import { isRejectMailEnabled, listUncertainHeldMails } from "@/lib/notify";
 import ApplicationList from "./ApplicationList";
 import DisplayingList from "./DisplayingList";
 import OrientationToggle from "./OrientationToggle";
+import RejectMailToggle from "./RejectMailToggle";
+import HeldMailList, { HeldMail } from "./HeldMailList";
 
 export default async function AdminPage() {
   // proxy でも確認しているが、ページ側でも毎回許可リストと照合する
@@ -31,6 +34,56 @@ export default async function AdminPage() {
     .eq("id", 1)
     .maybeSingle();
   const orientation = (settings?.orientation ?? "landscape") as "landscape" | "portrait";
+
+  // 却下メールの設定と保留分は別に読む(移行 SQL の実行前でも、向きの設定や一覧が壊れないように)
+  const rejectMailEnabled = await isRejectMailEnabled(supabase);
+  const { data: heldRows, error: heldError } = await supabase
+    .from("notification_logs")
+    .select("id, application_id, recipient, created_at, applications(applicant_name)")
+    .eq("status", "held")
+    .is("resolved_at", null)
+    .order("created_at", { ascending: true });
+  if (heldError) console.error("[admin] 保留メールの取得に失敗", heldError);
+  const toHeldMail = (row: {
+    id: string;
+    applicationId: string | null;
+    recipient: string;
+    applications: unknown;
+    at: string | null;
+  }): HeldMail => {
+    // 埋め込みは型の上で配列にもなり得るため、どちらでも名前を取り出す
+    const app = row.applications as { applicant_name?: string } | { applicant_name?: string }[] | null;
+    const applicantName = (Array.isArray(app) ? app[0] : app)?.applicant_name ?? "(申請が見つかりません)";
+    return {
+      id: row.id,
+      applicationId: row.applicationId,
+      applicantName,
+      recipient: row.recipient,
+      createdAtLabel: row.at
+        ? new Date(row.at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })
+        : "(日時不明)",
+    };
+  };
+  const heldMails: HeldMail[] = (heldRows ?? []).map((row) =>
+    toHeldMail({
+      id: row.id,
+      applicationId: row.application_id,
+      recipient: row.recipient,
+      applications: row.applications,
+      at: row.created_at,
+    })
+  );
+  // 送信を始めたまま終わらなかった行(送れたか分からない)。担当者に確認してもらう
+  const uncertainRows = await listUncertainHeldMails(supabase);
+  const uncertainMails: HeldMail[] = (uncertainRows ?? []).map((row) =>
+    toHeldMail({
+      id: row.id,
+      applicationId: row.application_id,
+      recipient: row.recipient,
+      applications: row.applications,
+      at: row.resolved_at,
+    })
+  );
 
   const all = (applications ?? []) as Application[];
   const withVideoUrl = all.map((a) => ({
@@ -99,6 +152,26 @@ export default async function AdminPage() {
       <section className="mt-8">
         <h2 className="text-lg font-semibold">表示の向き</h2>
         <OrientationToggle orientation={orientation} />
+      </section>
+
+      <section className="mt-8">
+        <h2 className="text-lg font-semibold">却下メールを送る(試運転中は停止)</h2>
+        <p className="mt-1 text-sm text-gray-500">
+          止めている間の却下メールは送らずに保留になります。承認のメールは常に送ります。
+        </p>
+        <RejectMailToggle enabled={rejectMailEnabled} />
+      </section>
+
+      <section className="mt-8">
+        <h2 className="text-lg font-semibold">保留中の却下メール ({heldMails.length}件)</h2>
+        {uncertainRows === null && (
+          <p className="mt-2 text-sm text-red-600">送信できたか不明なメールの一覧を取得できませんでした。</p>
+        )}
+        {heldError ? (
+          <p className="mt-2 text-sm text-red-600">保留中のメールを取得できませんでした。</p>
+        ) : (
+          <HeldMailList mails={heldMails} uncertainMails={uncertainMails} />
+        )}
       </section>
 
       <section className="mt-8">

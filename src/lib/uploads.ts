@@ -294,3 +294,64 @@ export async function cleanupStaleIncomingUploadsThrottled(supabase: SupabaseSer
     console.error("[upload] 未確定ファイルの掃除で例外", err);
   }
 }
+
+// 却下メールを保留している間のファイルの置き場所。確定時の <uuid>.<拡張子> は申請者が知り得る公開URLなので、
+// 保留中は推測できない held/<新しい uuid>.<拡張子> へ移す(取り消して未対応に戻した後もこのパスのまま使う)。
+// incoming/ の掃除(cleanupStaleIncomingUploads)は incoming/ だけを見るため、held/ のファイルには触らない
+export const HELD_PREFIX = "held";
+
+export function newHeldPath(currentPath: string): string {
+  const dot = currentPath.lastIndexOf(".");
+  const slash = currentPath.lastIndexOf("/");
+  const ext = dot > slash ? currentPath.slice(dot) : "";
+  return `${HELD_PREFIX}/${crypto.randomUUID()}${ext}`;
+}
+
+// 同じバケット内でファイルを移す。移せたら true(失敗はログに出す)
+export async function moveObject(
+  supabase: SupabaseServiceClient,
+  from: string,
+  to: string
+): Promise<boolean> {
+  try {
+    const { error } = await supabase.storage.from(BUCKET).move(from, to);
+    if (error) {
+      console.error("[storage] ファイルの移動に失敗", { from, to }, error);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error("[storage] ファイルの移動中に例外", { from, to }, err);
+    return false;
+  }
+}
+
+// ファイルを消す。消せたら true(失敗はログに出すだけで投げない)
+export async function removeObject(supabase: SupabaseServiceClient, path: string): Promise<boolean> {
+  try {
+    const { error } = await supabase.storage.from(BUCKET).remove([path]);
+    if (error) {
+      console.error("[storage] ファイルの削除に失敗", path, error);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error("[storage] ファイルの削除中に例外", path, err);
+    return false;
+  }
+}
+
+// ファイルがあるか。分からない(通信の失敗など)ときは null。
+// storage-js の exists は、無いとき(400 / 404)だけ data: false を返し、それ以外の失敗は例外を投げる
+export async function objectExists(
+  supabase: SupabaseServiceClient,
+  path: string
+): Promise<boolean | null> {
+  try {
+    const { data } = await supabase.storage.from(BUCKET).exists(path);
+    return data;
+  } catch (err) {
+    console.error("[storage] ファイルの有無の確認中に例外", path, err);
+    return null;
+  }
+}

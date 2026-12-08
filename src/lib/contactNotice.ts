@@ -1,5 +1,6 @@
-// 承認・却下の結果は自動メールで送らず、学生会の担当者が手で申請者に連絡する。
-// 承認・却下 API はこの形で連絡に要る情報を返し、管理画面が宛先と文面案を表示する。
+// 承認・却下の結果は src/lib/notify.ts が自動メールで送る。メールの件名・本文もここの文面を使う。
+// 承認・却下 API はこの形で連絡に要る情報も返し、メールを送れなかったとき(failed / skipped)に、
+// 管理画面が宛先と同じ文面を出して、担当者が手で連絡できるようにする。
 export type ContactInfo = {
   applicantName: string;
   applicantEmail: string;
@@ -7,7 +8,7 @@ export type ContactInfo = {
 } & (
   | { result: "displaying"; endsAt: string } // endsAt は表示用の日付文字列(日本時間)
   | { result: "queued" }
-  | { result: "rejected"; rejectionReason: string } // rejectionReason は理由の表示文
+  | { result: "rejected"; rejectionReason: string } // rejectionReason は担当者が書いた理由(自由記述)
 );
 
 export const CONTACT_SUBJECT: Record<ContactInfo["result"], string> = {
@@ -22,8 +23,12 @@ export const CONTACT_RESULT_LABEL: Record<ContactInfo["result"], string> = {
   rejected: "却下",
 };
 
-// 申請者へ送る文面案(件名は含めない)
-export function buildContactMessage(info: ContactInfo): string {
+// 申請者へ送る本文(件名は含めない)。自動メールと、送れなかったときの手動連絡用で同じ文面にする
+// intro は冒頭の1文。既定は担当者の審査を前提にした文。自動承認では学生会が目で確認したとは書かない
+export const DEFAULT_INTRO = "学内デジタルサイネージへの掲示申請について、学生会にて内容を確認いたしました。";
+export const AUTO_APPROVAL_INTRO = "学内デジタルサイネージへの掲示申請について、審査が完了しました。";
+
+export function buildContactMessage(info: ContactInfo, intro: string = DEFAULT_INTRO): string {
   let body: string[];
   if (info.result === "displaying") {
     body = [
@@ -44,13 +49,14 @@ export function buildContactMessage(info: ContactInfo): string {
     body = [
       "誠に申し訳ございませんが、今回は掲載を見送らせていただきます。",
       "",
-      `見送りの理由: ${info.rejectionReason}`,
+      "見送りの理由:",
+      info.rejectionReason,
     ];
   }
   return [
     `${info.applicantName} 様`,
     "",
-    "学内デジタルサイネージへの掲示申請について、学生会にて内容を確認いたしました。",
+    intro,
     ...body,
     "",
     "ご不明な点があれば学生会までご連絡ください。",
