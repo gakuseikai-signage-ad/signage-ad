@@ -57,8 +57,14 @@ export const FRAME_POSITIONS = [0.1, 0.4, 0.7, 0.95];
 // 隠す処理全体の時間の上限(ミリ秒)。超えたらAIに送らず担当者へ回す(関数の maxDuration 60秒に収めるため)
 export const REDACT_BUDGET_MS = 25_000;
 
-// 1回のAI呼び出しの時間の上限(ミリ秒)
+// 1回のAI呼び出しの時間の上限(ミリ秒)。全体の締め切りまでの残りがこれより短ければ、残りに合わせる
 export const AI_TIMEOUT_MS = 20_000;
+
+// 確認全体の締め切り(確認の関数が呼ばれてからのミリ秒)。maxDuration 60秒より手前で、記録を書く時間を残す
+export const REVIEW_DEADLINE_MS = 50_000;
+
+// AIを呼ぶ前に、締め切りまでこれだけ残っていなければ、呼ばずに要確認で終える(ミリ秒)
+export const AI_MIN_REMAINING_MS = 5_000;
 
 // QRコード・URLで通すドメイン(このドメインそのものか、そのサブドメイン)。
 // それ以外は担当者へ回す(magi-criteria-and-prompts.md の許可リスト案)

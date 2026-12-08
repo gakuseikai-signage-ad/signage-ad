@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse, after } from "next/server";
+import { REVIEW_DEADLINE_MS } from "@/lib/magi/config";
 import { runMagiReview } from "@/lib/magi/run";
 
 // MAGI の確認を動かす内部用の口。申請の確定(api/applications/confirm)からだけ呼ぶ。
@@ -13,6 +14,8 @@ export const maxDuration = 60;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export async function POST(req: NextRequest) {
+  // 締め切りは呼ばれた時点から数える(maxDuration もここから数えられるため)
+  const deadline = Date.now() + REVIEW_DEADLINE_MS;
   const secret = process.env.MAGI_INTERNAL_SECRET?.trim();
   if (!secret || !secretMatches(req.headers.get("x-magi-secret"), secret)) {
     return NextResponse.json({ error: "認証が必要です。" }, { status: 401 });
@@ -28,7 +31,7 @@ export async function POST(req: NextRequest) {
 
   after(async () => {
     try {
-      await runMagiReview(applicationId);
+      await runMagiReview(applicationId, deadline);
     } catch (err) {
       console.error("[magi] 確認の処理に失敗", { applicationId }, err);
     }

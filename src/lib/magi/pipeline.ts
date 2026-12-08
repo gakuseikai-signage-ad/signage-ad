@@ -1,4 +1,10 @@
-import { REDACT_BUDGET_MS, type MagiResult, type MagiReviewer } from "./config";
+import {
+  AI_MIN_REMAINING_MS,
+  REDACT_BUDGET_MS,
+  REVIEW_DEADLINE_MS,
+  type MagiResult,
+  type MagiReviewer,
+} from "./config";
 import {
   DETECT_PROMPT,
   DETECT_SCHEMA,
@@ -8,7 +14,7 @@ import {
   parseReviewAnswer,
 } from "./prompts";
 import type { AiReviewerId, MagiProvider } from "./provider";
-import { redactImage, terminateRedactWorker, type RedactResult } from "./redact";
+import { redactImage, type RedactResult } from "./redact";
 
 // MAGI の本体(DB には触らない)。画像(動画なら抜き出したコマ)を受け取り、
 // ①必ず先に隠す(QRコードの照合と黒塗りもここ) ②隠しきれなければAIを呼ばずに要確認
@@ -45,6 +51,9 @@ export interface PipelineOptions {
   models: { A: string; B: string; C: string };
   // 隠す処理全体の時間の上限(ミリ秒)
   redactBudgetMs?: number;
+  // 確認全体の締め切り(Date.now() の値)。無ければ今から REVIEW_DEADLINE_MS 後。
+  // 隠す処理と AI の呼び出しをこの中に収め、AI の前に時間が足りなければ呼ばずに要確認で終える
+  deadline?: number;
 }
 
 // images は元の画像(PNG / JPEG / WebP)。1枚以上
@@ -52,7 +61,12 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
   const rows: ReviewRow[] = [];
   const frameMs: number[] = [];
   let aiCalls = 0;
-  const budget = opts.redactBudgetMs ?? REDACT_BUDGET_MS;
+  const deadline = opts.deadline ?? Date.now() + REVIEW_DEADLINE_MS;
+  // 隠す処理は、AI のための時間を残したうえで締め切りに収める
+  const budget = Math.min(
+    opts.redactBudgetMs ?? REDACT_BUDGET_MS,
+    deadline - Date.now() - AI_MIN_REMAINING_MS
+  );
 
   // ① 隠す(コマごとに順番に。OCR の作業用スレッドは1つ)。1枚の途中でも時間の上限で打ち切る
   const t0 = Date.now();
@@ -66,11 +80,12 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
         budgetExceeded = true;
         break;
       }
-      const r = await withTimeout(redactImage(img), remaining);
+      const controller = new AbortController();
+      const r = await withTimeout(redactImage(img, controller.signal), remaining);
       if (r === TIMED_OUT) {
         budgetExceeded = true;
-        // 途中の OCR を止める(次の確認で作り直す)
-        await terminateRedactWorker().catch(() => {});
+        // 打ち切った処理は、次の段階の切れ目で止まる(共有の OCR スレッドは止めない)
+        controller.abort();
         break;
       }
       redacted.push(r);
@@ -133,6 +148,15 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
     return { result: decideResult(rows), rows, aiCalls, frameMs };
   }
 
+  // 締め切りまでの残りが足りなければ、AI を呼ばずに要確認で終える
+  const aiRemaining = deadline - Date.now();
+  if (aiRemaining < AI_MIN_REMAINING_MS) {
+    for (const id of reviewers) {
+      rows.push(errorRow(id, opts.models[id], "締め切りまでの時間が足りないため呼ばなかった", null));
+    }
+    return { result: decideResult(rows), rows, aiCalls, frameMs };
+  }
+
   const settled = await Promise.allSettled(
     reviewers.map(async (id) => {
       const model = opts.models[id];
@@ -146,6 +170,7 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
           prompt: id === "C" ? DETECT_PROMPT : REVIEW_PROMPT,
           schema: id === "C" ? DETECT_SCHEMA : REVIEW_SCHEMA,
           images: masked,
+          timeoutMs: aiRemaining,
         });
       } catch (err) {
         return errorRow(id, model, errorMessage(err), Date.now() - started);

@@ -76,8 +76,13 @@ function runFfmpeg(bin: string, args: string[], timeoutMs: number): Promise<Buff
 }
 
 // video は動画のバイト列、durationSeconds は申請時に記録した尺(ffprobe は同梱されないため)
-export async function extractFrames(video: Buffer, durationSeconds: number): Promise<Buffer[]> {
-  const deadline = Date.now() + EXTRACT_FRAMES_BUDGET_MS;
+// overallDeadline は確認全体の締め切り(Date.now() の値)。コマ抜き出しの上限とどちらか早い方で打ち切る
+export async function extractFrames(
+  video: Buffer,
+  durationSeconds: number,
+  overallDeadline?: number
+): Promise<Buffer[]> {
+  const deadline = Math.min(Date.now() + EXTRACT_FRAMES_BUDGET_MS, overallDeadline ?? Infinity);
   const bin = await ffmpegPath();
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magi-"));
   const input = path.join(dir, "input");
@@ -102,6 +107,10 @@ export async function extractFrames(video: Buffer, durationSeconds: number): Pro
           "error",
           "-protocol_whitelist",
           "file,pipe",
+          // 読む形式も、申請で受け付ける動画(MP4・MOV・WebM)の分解器に限る。
+          // ffmpeg 4.1 の分解器の名前は "mov,mp4,m4a,3gp,3g2,mj2" と "matroska,webm"
+          "-format_whitelist",
+          "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
           "-ss",
           t.toFixed(2),
           "-i",

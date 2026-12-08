@@ -12,6 +12,8 @@ export interface MagiProviderRequest {
   schema: object;
   // 隠したあとの JPEG
   images: Buffer[];
+  // この呼び出しの時間の上限(ミリ秒)。無ければ AI_TIMEOUT_MS
+  timeoutMs?: number;
 }
 
 export interface MagiProvider {
@@ -35,7 +37,7 @@ const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models
 export function createGeminiProvider(apiKey: string): MagiProvider {
   return {
     name: "gemini",
-    async generate({ model, prompt, schema, images }) {
+    async generate({ model, prompt, schema, images, timeoutMs }) {
       const body = {
         contents: [
           {
@@ -61,7 +63,7 @@ export function createGeminiProvider(apiKey: string): MagiProvider {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+          signal: AbortSignal.timeout(Math.max(1, Math.min(AI_TIMEOUT_MS, timeoutMs ?? AI_TIMEOUT_MS))),
         });
       } catch (err) {
         const timeout = err instanceof Error && err.name === "TimeoutError";

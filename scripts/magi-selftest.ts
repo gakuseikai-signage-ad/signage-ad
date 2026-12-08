@@ -19,7 +19,7 @@ import {
   type ReviewRow,
 } from "../src/lib/magi/pipeline";
 import { createFakeProvider, MagiProviderError, type MagiProvider } from "../src/lib/magi/provider";
-import { isAllowedUrl } from "../src/lib/magi/qr";
+import { MAX_QR_CODES, isAllowedUrl } from "../src/lib/magi/qr";
 import { terminateRedactWorker } from "../src/lib/magi/redact";
 
 const MODELS = { A: "test-a", B: "test-b", C: "test-c" };
@@ -263,6 +263,34 @@ async function main() {
   check("拒否: LINE の友だち追加 URL", !isAllowedUrl("https://line.me/R/ti/p/@example"));
   check("許可: LINE の公式ページ", isAllowedUrl("https://line.me/ja/"));
 
+  // ---- QRコードが上限(MAX_QR_CODES)以上 → 読み残しを塗れないおそれがあるので担当者へ ----
+  {
+    const layers = [];
+    for (let i = 0; i < MAX_QR_CODES + 1; i++) {
+      const qr = await QRCode.toBuffer(`https://www.sus.ac.jp/club/${i}`, { width: 220, margin: 2 });
+      layers.push({ input: qr, left: 60 + (i % 3) * 330, top: 560 + Math.floor(i / 3) * 330 });
+    }
+    const many = await sharp(plain).composite(layers).png().toBuffer();
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([many], { provider, models: MODELS });
+    check(
+      `QR が${MAX_QR_CODES + 1}個 → 担当者へ、AI は0回`,
+      r.result === "needs_review" && calls.length === 0,
+      find(r, "redact")?.reason ?? ""
+    );
+  }
+
+  // ---- 全体の締め切りが近ければ、隠す処理を打ち切り AI は呼ばない ----
+  {
+    const { provider, calls } = countingProvider();
+    const r = await runPipeline([plain], { provider, models: MODELS, deadline: Date.now() + 5_500 });
+    check(
+      "締め切り間近 → needs_review、AI は0回",
+      r.result === "needs_review" && calls.length === 0,
+      find(r, "redact")?.reason ?? ""
+    );
+  }
+
   // ---- 動く画像(複数コマの WebP)は担当者へ ----
   {
     const second = await poster(["軽音楽部 定期ライブ", "2コマ目"]);
@@ -360,6 +388,27 @@ async function main() {
     timings.push(`動画のコマ抜き出し(4コマ): ${extractMs}ms`);
     check("動画 → clear(fake)", r.result === "clear", `result=${r.result}`);
     check("動画: AI に渡すのは隠した4コマ", calls.length === 3 && calls.every((c) => c.images.length === 4));
+
+    // 受け付ける形式(MP4・MOV・WebM)の分解器だけを使う。WebM は読め、AVI は読まない
+    const webmPath = path.join(tmp, "plain.webm");
+    const aviPath = path.join(tmp, "plain.avi");
+    for (const [out, codec] of [
+      [webmPath, "libvpx"],
+      [aviPath, "mpeg4"],
+    ] as const) {
+      execFileSync(ffmpegInstaller.path, [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-loop", "1", "-i", pngPath, "-t", "3", "-r", "10",
+        "-vf", "scale=270:338", "-c:v", codec, "-pix_fmt", "yuv420p", out,
+      ]);
+    }
+    const webmFrames = await extractFrames(fs.readFileSync(webmPath), 3).catch(() => []);
+    check("動画: WebM から4コマ抜き出せる", webmFrames.length === 4);
+    const aviError = await extractFrames(fs.readFileSync(aviPath), 3).then(
+      () => null,
+      (err: unknown) => (err instanceof Error ? err.message : String(err))
+    );
+    check("動画: 許可していない形式(AVI)は読まない", aviError !== null, (aviError ?? "").slice(0, 80));
   }
 
   // ---- 7. 連絡先入りの動画: どのコマも塗ってから送る ----

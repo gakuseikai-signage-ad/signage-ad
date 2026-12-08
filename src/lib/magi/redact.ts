@@ -4,7 +4,7 @@ import { createWorker, type Worker } from "tesseract.js";
 import os from "node:os";
 import path from "node:path";
 import { MAX_SIDE } from "./config";
-import { decodeQrCodes, type QrFinding } from "./qr";
+import { MAX_QR_CODES, decodeQrCodes, type QrFinding } from "./qr";
 
 // AIに送る前に、顔をぼかし、個人情報らしき文字を黒塗りする(magi-proto/redact.js の移植)。
 // 隠しきれないおそれがある画像は needsHuman を立てる(その申請はAIに送らず担当者へ回す)。
@@ -73,9 +73,15 @@ function faceSession() {
   return facePromise;
 }
 
-async function detectFaces(buf: Buffer, W: number, H: number): Promise<Box[]> {
+// 打ち切られた(時間切れで結果を待たれなくなった)処理を、裏で続けないための確認
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error("隠す処理を打ち切りました");
+}
+
+async function detectFaces(buf: Buffer, W: number, H: number, signal?: AbortSignal): Promise<Box[]> {
   const all = await detectRegion(buf, { left: 0, top: 0, width: W, height: H }, SCORE_TH);
   for (const n of TILE_GRIDS) {
+    throwIfAborted(signal);
     const tw = Math.ceil(W / n);
     const th = Math.ceil(H / n);
     const ox = Math.round(tw * 0.25);
@@ -221,12 +227,18 @@ function ocrWorker() {
   return workerPromise;
 }
 
-// OCR の作業用スレッドを止める(時間切れのとき・確認用スクリプトの終了時に使う)。次の OCR で作り直す
-export async function terminateRedactWorker() {
-  if (!workerPromise) return;
-  const w = await workerPromise.catch(() => null);
+// 渡された作業用スレッドを捨てる。共有の workerPromise がまだそれを指しているときだけ外して止める
+// (別の確認がもう作り直した新しいスレッドを止めないため)。外すのは止める処理を待つ前に行う
+async function discardWorker(p: Promise<Worker>) {
+  if (workerPromise !== p) return;
   workerPromise = undefined;
-  await w?.terminate();
+  const w = await p.catch(() => null);
+  await w?.terminate().catch(() => {});
+}
+
+// OCR の作業用スレッドを止める(確認用スクリプトの終了時に使う)。次の OCR で作り直す
+export async function terminateRedactWorker() {
+  if (workerPromise) await discardWorker(workerPromise);
 }
 
 // 読み取りを助けるための画像の変形。rot90 / rot-90 は縦書き(横倒しの英数字)を読むため
@@ -243,10 +255,11 @@ interface OcrWord {
   bbox: { x0: number; y0: number; x1: number; y1: number };
 }
 
-async function detectPiiText(buf: Buffer, W: number, H: number) {
+async function detectPiiText(buf: Buffer, W: number, H: number, signal?: AbortSignal) {
   const hits: TextHit[] = [];
   const reasons: string[] = [];
   for (const v of VARIANTS) {
+    throwIfAborted(signal);
     let img = sharp(buf).removeAlpha();
     let angle = 0;
     if (v === "gray") img = img.grayscale().normalise().threshold(150);
@@ -256,6 +269,7 @@ async function detectPiiText(buf: Buffer, W: number, H: number) {
       img = img.rotate(angle, { background: "#ffffff" });
     }
     const vbuf = await img.png().toBuffer();
+    throwIfAborted(signal);
     const r = await ocrLines(vbuf);
     if (v === "plain") {
       const unread = r.words.filter(
@@ -302,7 +316,8 @@ function unrotate(h: TextHit, angle: number, W: number, H: number): TextHit {
 }
 
 async function ocrLines(buf: Buffer): Promise<{ hits: TextHit[]; words: OcrWord[] }> {
-  const worker = await ocrWorker();
+  const workerP = ocrWorker();
+  const worker = await workerP;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("OCR が時間内に終わりませんでした")), OCR_TIMEOUT_MS);
@@ -311,8 +326,8 @@ async function ocrLines(buf: Buffer): Promise<{ hits: TextHit[]; words: OcrWord[
   try {
     ({ data } = await Promise.race([worker.recognize(buf, {}, { blocks: true, text: true }), timeout]));
   } catch (err) {
-    // 止まったままの作業用スレッドを残さない
-    await terminateRedactWorker().catch(() => {});
+    // 止まったままの作業用スレッドを残さない(このとき使ったスレッドだけを捨てる)
+    await discardWorker(workerP);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -365,7 +380,8 @@ async function ocrLines(buf: Buffer): Promise<{ hits: TextHit[]; words: OcrWord[
 
 // ---- 隠す ----
 // input は画像のバイト列(PNG / JPEG / WebP)。EXIF の向きを直してから処理する
-export async function redactImage(input: Buffer): Promise<RedactResult> {
+// signal が中止されたら、段階の切れ目で処理をやめる(時間切れで待たれなくなった処理を裏で続けない)
+export async function redactImage(input: Buffer, signal?: AbortSignal): Promise<RedactResult> {
   const t0 = Date.now();
   const inputMeta = await sharp(input).metadata();
   // 動く WebP・APNG などは1コマ目しか確かめられないので、担当者へ回す
@@ -402,21 +418,24 @@ export async function redactImage(input: Buffer): Promise<RedactResult> {
   // QRコードを先に読み、その範囲を黒く塗ってから顔検出・OCR にかける。
   // 許可リスト内のものも塗る(中身をAIに読ませない。照合はこちらで済ませてある)。
   // 先に塗るのは、QRコードの模様を OCR が「読めない英数字」と取り違えて担当者行きにしないため
+  throwIfAborted(signal);
   const qrCodes = await decodeQrCodes(raw, W, H);
   const buf =
     qrCodes.length > 0 ? await sharp(raw).composite(qrCodes.map((c) => blackBox(c.box))).png().toBuffer() : raw;
 
   const tFace0 = Date.now();
-  const faces = await detectFaces(buf, W, H);
+  throwIfAborted(signal);
+  const faces = await detectFaces(buf, W, H, signal);
   const tFace = Date.now() - tFace0;
   const tOcr0 = Date.now();
-  const pii = await detectPiiText(buf, W, H);
+  const pii = await detectPiiText(buf, W, H, signal);
   const hits = pii.hits;
   const tOcr = Date.now() - tOcr0;
   const reasons = [...pii.reasons];
   if (animated) reasons.push("動く画像(複数コマ)");
   const blockedQr = qrCodes.filter((c) => !c.allowed);
   if (blockedQr.length > 0) reasons.push(`許可リスト外のQRコード ${blockedQr.length}件`);
+  if (qrCodes.length >= MAX_QR_CODES) reasons.push(`QRコードが多い(${MAX_QR_CODES}件以上。読み残しを塗れないおそれ)`);
   const needsHuman = reasons.length > 0;
 
   const layers: OverlayOptions[] = [];

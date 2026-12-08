@@ -8,8 +8,13 @@ import { ALLOWED_URL_DOMAINS } from "./config";
 
 // 読み取りに使う画像の長辺。大きすぎると遅く、小さすぎると細かいQRコードが読めない
 const QR_MAX_SIDE = 1500;
-// 1枚の画像から読むQRコードの数の上限(jsQR は1回に1つしか読まないので、読んだ所を塗りつぶして繰り返す)
-const MAX_CODES = 5;
+// 複数のQRコードを読むためのタイルの分け方(3×3・5×5。試した中で取りこぼしが少なく、1枚約0.8秒)。
+// それでも並べ方によっては読み残す(jsQR の限界)。読み残したQRコードは塗られないが、
+// その模様を OCR が「読めていない英数字」と読んで担当者行きになることが多い(確実ではない)
+const QR_TILE_GRIDS = [3, 5];
+// 1枚の画像から読むQRコードの数の上限(jsQR は1回に1つしか読まないので、読んだ所を塗りつぶして繰り返す)。
+// この数に届いたら、読み残し(塗られないQRコード)があるかもしれないので、呼び出し側で担当者へ回す
+export const MAX_QR_CODES = 5;
 
 export interface QrFinding {
   // url: http(s) の URL / other: それ以外(tel:・mailto:・vCard・ただの文字など)
@@ -49,43 +54,75 @@ function parseHttpUrl(value: string): URL | null {
   }
 }
 
-// image は向きを直した画像、W・H はその大きさ
+// image は向きを直した画像、W・H はその大きさ。
+// jsQR は1つの画像に複数のQRコードがあると1つも読めないことがあるので、
+// 全体に加えて、重なりのあるタイル(QR_TILE_GRIDS)でも読む
 export async function decodeQrCodes(image: Buffer, W: number, H: number): Promise<QrFinding[]> {
   const { data, info } = await sharp(image)
     .resize(QR_MAX_SIDE, QR_MAX_SIDE, { fit: "inside", withoutEnlargement: true })
     .ensureAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
-  const sx = W / info.width;
-  const sy = H / info.height;
+  const IW = info.width;
+  const IH = info.height;
+  const sx = W / IW;
+  const sy = H / IH;
+  // 読んだQRコードは白く塗り、ほかの範囲で同じものを読み直さないようにする
   const pixels = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
   const findings: QrFinding[] = [];
-  for (let i = 0; i < MAX_CODES; i++) {
-    const code = jsQR(pixels, info.width, info.height, { inversionAttempts: "attemptBoth" });
-    if (!code) break;
-    const url = parseHttpUrl(code.data);
-    const loc = code.location;
-    const xs = [loc.topLeftCorner.x, loc.topRightCorner.x, loc.bottomLeftCorner.x, loc.bottomRightCorner.x];
-    const ys = [loc.topLeftCorner.y, loc.topRightCorner.y, loc.bottomLeftCorner.y, loc.bottomRightCorner.y];
-    // 外側の余白の分も含めて少し広く取る
-    const pad = Math.max(4, (Math.max(...xs) - Math.min(...xs)) * 0.08);
-    const x0 = Math.max(0, Math.floor(Math.min(...xs) - pad));
-    const x1 = Math.min(info.width - 1, Math.ceil(Math.max(...xs) + pad));
-    const y0 = Math.max(0, Math.floor(Math.min(...ys) - pad));
-    const y1 = Math.min(info.height - 1, Math.ceil(Math.max(...ys) + pad));
-    findings.push({
-      type: url ? "url" : "other",
-      host: url ? url.hostname.toLowerCase() : null,
-      allowed: isAllowedUrl(code.data),
-      box: { x: x0 * sx, y: y0 * sy, w: (x1 - x0 + 1) * sx, h: (y1 - y0 + 1) * sy },
-    });
-    // 読んだQRコードの範囲を白く塗って、次のQRコードを探す
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const o = (y * info.width + x) * 4;
-        pixels[o] = pixels[o + 1] = pixels[o + 2] = 255;
+
+  const regions: { left: number; top: number; width: number; height: number }[] = [
+    { left: 0, top: 0, width: IW, height: IH },
+  ];
+  for (const n of QR_TILE_GRIDS) {
+    const tw = Math.ceil(IW / n);
+    const th = Math.ceil(IH / n);
+    const ox = Math.round(tw * 0.25);
+    const oy = Math.round(th * 0.25);
+    for (let gy = 0; gy < n; gy++) {
+      for (let gx = 0; gx < n; gx++) {
+        const left = Math.max(0, gx * tw - ox);
+        const top = Math.max(0, gy * th - oy);
+        regions.push({ left, top, width: Math.min(IW - left, tw + ox * 2), height: Math.min(IH - top, th + oy * 2) });
       }
     }
+  }
+
+  for (const r of regions) {
+    if (r.width < 21 || r.height < 21) continue;
+    for (let i = 0; i < MAX_QR_CODES && findings.length < MAX_QR_CODES; i++) {
+      // この範囲の画素を写して読む(白く塗った所も反映される)
+      const part = new Uint8ClampedArray(r.width * r.height * 4);
+      for (let y = 0; y < r.height; y++) {
+        const from = ((r.top + y) * IW + r.left) * 4;
+        part.set(pixels.subarray(from, from + r.width * 4), y * r.width * 4);
+      }
+      const code = jsQR(part, r.width, r.height, { inversionAttempts: "attemptBoth" });
+      if (!code) break;
+      const url = parseHttpUrl(code.data);
+      const loc = code.location;
+      const xs = [loc.topLeftCorner.x, loc.topRightCorner.x, loc.bottomLeftCorner.x, loc.bottomRightCorner.x];
+      const ys = [loc.topLeftCorner.y, loc.topRightCorner.y, loc.bottomLeftCorner.y, loc.bottomRightCorner.y];
+      // 外側の余白の分も含めて少し広く取る(座標は縮めた画像全体のもの)
+      const pad = Math.max(4, (Math.max(...xs) - Math.min(...xs)) * 0.08);
+      const x0 = Math.max(0, Math.floor(r.left + Math.min(...xs) - pad));
+      const x1 = Math.min(IW - 1, Math.ceil(r.left + Math.max(...xs) + pad));
+      const y0 = Math.max(0, Math.floor(r.top + Math.min(...ys) - pad));
+      const y1 = Math.min(IH - 1, Math.ceil(r.top + Math.max(...ys) + pad));
+      findings.push({
+        type: url ? "url" : "other",
+        host: url ? url.hostname.toLowerCase() : null,
+        allowed: isAllowedUrl(code.data),
+        box: { x: x0 * sx, y: y0 * sy, w: (x1 - x0 + 1) * sx, h: (y1 - y0 + 1) * sy },
+      });
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const o = (y * IW + x) * 4;
+          pixels[o] = pixels[o + 1] = pixels[o + 2] = 255;
+        }
+      }
+    }
+    if (findings.length >= MAX_QR_CODES) break;
   }
   return findings;
 }

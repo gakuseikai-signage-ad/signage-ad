@@ -1,6 +1,6 @@
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { BUCKET } from "@/lib/uploads";
-import { magiModels } from "./config";
+import { REVIEW_DEADLINE_MS, magiModels } from "./config";
 import { extractFrames } from "./frames";
 import { readMagiMode } from "./mode";
 import { runPipeline, type ReviewRow } from "./pipeline";
@@ -10,7 +10,11 @@ import { createProviderFromEnv } from "./provider";
 // この段階(log_only)では記録だけ。承認・却下・表示には何も影響させない。
 // 申請者の氏名・メールアドレスは読まない(AIにも記録にも渡らない)
 
-export async function runMagiReview(applicationId: string): Promise<void> {
+// deadline は確認全体の締め切り(Date.now() の値)。コマの抜き出し・隠す処理・AI の呼び出しをこの中に収める
+export async function runMagiReview(
+  applicationId: string,
+  deadline: number = Date.now() + REVIEW_DEADLINE_MS
+): Promise<void> {
   const supabase = createServiceRoleClient();
 
   const mode = await readMagiMode(supabase);
@@ -42,11 +46,14 @@ export async function runMagiReview(applicationId: string): Promise<void> {
     const media = Buffer.from(await blob.arrayBuffer());
 
     const images =
-      app.media_type === "video" ? await extractFrames(media, Number(app.video_duration_seconds)) : [media];
+      app.media_type === "video"
+        ? await extractFrames(media, Number(app.video_duration_seconds), deadline)
+        : [media];
 
     const outcome = await runPipeline(images, {
       provider: createProviderFromEnv(),
       models: magiModels(),
+      deadline,
     });
     await saveResult(supabase, applicationId, outcome.result, outcome.rows);
     console.log("[magi] 確認結果", {
