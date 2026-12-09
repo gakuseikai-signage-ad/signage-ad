@@ -75,7 +75,7 @@ export function parseDailyLimits(env: string | undefined): Record<string, number
   for (const part of (env ?? "").split(",")) {
     const [name, value] = part.split("=").map((s) => s?.trim());
     const n = Number(value);
-    if (name && Number.isInteger(n) && n >= 0) out[name] = n;
+    if (name && value && Number.isInteger(n) && n >= 0) out[name] = n;
   }
   return out;
 }
