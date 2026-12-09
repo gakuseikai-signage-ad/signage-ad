@@ -5,7 +5,8 @@ type SupabaseServiceClient = ReturnType<typeof createServiceRoleClient>;
 
 // 申請の確定(api/applications/confirm)から、レスポンスのあとで MAGI の確認を始める。
 // 重い処理(顔検出・OCR・ffmpeg)は別の関数(api/magi/review)で動かし、確定の関数には含めない。
-// ここでの失敗は申請の受け付けに影響させない(記録だけ残す)
+// ここでの失敗は申請の受け付けに影響させない(記録だけ残す)。
+// 管理画面の「AIの確認をやり直す」からも呼ぶ。始められたら true を返す
 
 const TRIGGER_TIMEOUT_MS = 10_000;
 
@@ -13,15 +14,15 @@ export async function triggerMagiReview(
   supabase: SupabaseServiceClient,
   applicationId: string,
   requestUrl: string
-): Promise<void> {
+): Promise<boolean> {
   try {
     const mode = await readMagiMode(supabase);
-    if (mode === "off") return;
+    if (mode === "off") return false;
 
     const secret = process.env.MAGI_INTERNAL_SECRET?.trim();
     if (!secret) {
       console.error("[magi] MAGI_INTERNAL_SECRET が未設定のため確認を始めません", { applicationId });
-      return;
+      return false;
     }
 
     // 呼び先は MAGI_BASE_URL。本番では必ず設定する(受けたリクエストの Host から合言葉の送り先を決めないため)。
@@ -29,7 +30,7 @@ export async function triggerMagiReview(
     const configured = process.env.MAGI_BASE_URL?.trim();
     if (!configured && process.env.VERCEL_ENV === "production") {
       console.error("[magi] 本番で MAGI_BASE_URL が未設定のため確認を始めません", { applicationId });
-      return;
+      return false;
     }
     const base = configured || new URL(requestUrl).origin;
     const res = await fetch(new URL("/api/magi/review", base), {
@@ -42,8 +43,11 @@ export async function triggerMagiReview(
     });
     if (!res.ok) {
       console.error("[magi] 確認の開始に失敗", { applicationId, status: res.status });
+      return false;
     }
+    return true;
   } catch (err) {
     console.error("[magi] 確認の開始中に例外", { applicationId }, err);
+    return false;
   }
 }

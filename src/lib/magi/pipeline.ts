@@ -14,16 +14,16 @@ import {
   parseReviewAnswer,
 } from "./prompts";
 import type { AiReviewerId, MagiProvider } from "./provider";
+import { QUOTA_SKIP_REASON, checkQuota, type UsageByModel } from "./quota";
 import { redactImage, type RedactResult } from "./redact";
+import { DETECT_VERDICT, QR_VERDICT, REDACT_VERDICT, REVIEW_OK } from "./verdicts";
 
 // MAGI の本体(DB には触らない)。画像(動画なら抜き出したコマ)を受け取り、
 // ①必ず先に隠す(QRコードの照合と黒塗りもここ) ②隠しきれなければAIを呼ばずに要確認
 // ③判定A・B・点検Cを同時に呼ぶ ④まとめる
 
-export const REDACT_VERDICT = { sent: "AIへ送信", human: "担当者へ" } as const;
-export const QR_VERDICT = { none: "なし", allowed: "許可リスト内", blocked: "許可リスト外" } as const;
-export const DETECT_VERDICT = { none: "検出なし", found: "検出あり" } as const;
-export const REVIEW_OK = "問題なし";
+// 記録の verdict の値は verdicts.ts(管理画面からも読むため、重い部品を読まない別のファイルに置く)
+export { DETECT_VERDICT, QR_VERDICT, REDACT_VERDICT, REVIEW_OK };
 
 // ai_reviews の1行(application_id は保存する側で足す)
 export interface ReviewRow {
@@ -54,6 +54,10 @@ export interface PipelineOptions {
   // 確認全体の締め切り(Date.now() の値)。無ければ今から REVIEW_DEADLINE_MS 後。
   // 隠す処理と AI の呼び出しをこの中に収め、AI の前に時間が足りなければ呼ばずに要確認で終える
   deadline?: number;
+  // 直近24時間にモデルごとに呼んだ回数(無料枠の見張り)。無い・数えられなかったときは見張りを飛ばす
+  usage?: UsageByModel | null;
+  // モデルごとの1日の上限(確認用に差し替えられるように)。無ければ config の値
+  limitFor?: (model: string) => number;
 }
 
 // images は元の画像(PNG / JPEG / WebP)。1枚以上
@@ -146,6 +150,24 @@ export async function runPipeline(images: Buffer[], opts: PipelineOptions): Prom
       rows.push(errorRow(id, opts.models[id], "AIの呼び出し口がありません(GEMINI_API_KEY が未設定)", null));
     }
     return { result: decideResult(rows), rows, aiCalls, frameMs };
+  }
+
+  // 無料枠の1日の上限に近ければ、AI を呼ばずに要確認で終える(429 を待たずに止める)
+  if (opts.usage) {
+    const quota = checkQuota(opts.models, opts.usage, opts.limitFor);
+    if (quota.blocked) {
+      for (const id of reviewers) {
+        rows.push(
+          errorRow(
+            id,
+            opts.models[id],
+            `${QUOTA_SKIP_REASON}(${quota.model}: 直近24時間 ${quota.used}回 / 1日 ${quota.limit}回)`,
+            null
+          )
+        );
+      }
+      return { result: decideResult(rows), rows, aiCalls, frameMs };
+    }
   }
 
   // 締め切りまでの残りが足りなければ、AI を呼ばずに要確認で終える

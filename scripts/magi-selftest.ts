@@ -8,7 +8,8 @@ import path from "node:path";
 import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
 import QRCode from "qrcode";
 import sharp from "sharp";
-import { extractFrames } from "../src/lib/magi/frames";
+import { dailyLimitFor, parseDailyLimits, UNKNOWN_MODEL_RPD } from "../src/lib/magi/config";
+import { extractFrames, MIN_FRAMES } from "../src/lib/magi/frames";
 import {
   DETECT_VERDICT,
   QR_VERDICT,
@@ -20,7 +21,11 @@ import {
 } from "../src/lib/magi/pipeline";
 import { createFakeProvider, MagiProviderError, type MagiProvider } from "../src/lib/magi/provider";
 import { MAX_QR_CODES, isAllowedUrl } from "../src/lib/magi/qr";
+import { QUOTA_SKIP_REASON, checkQuota, requiredCalls } from "../src/lib/magi/quota";
 import { terminateRedactWorker } from "../src/lib/magi/redact";
+import { buildMagiCard } from "../src/lib/magi/show";
+import { aggregateTrial, needsReviewReasons, type TrialAppRow } from "../src/lib/magi/stats";
+import { canRerunMagi, magiStatus } from "../src/lib/magi/status";
 
 const MODELS = { A: "test-a", B: "test-b", C: "test-c" };
 const W = 1080;
@@ -368,6 +373,158 @@ async function main() {
     check("キー未設定 → needs_review、AI は0回", r.result === "needs_review" && r.aiCalls === 0);
   }
 
+  // ---- 5b. 無料枠の見張り(429 を待たずに止める) ----
+  {
+    // MODELS は A・B・C が別のモデル。上限 100 なら 9割 = 90 回まで
+    const limit100 = () => 100;
+    check(
+      "無料枠: 必要な回数(B と C が同じモデルなら2回)",
+      JSON.stringify(requiredCalls({ A: "x", B: "y", C: "y" })) === JSON.stringify({ x: 1, y: 2 })
+    );
+    check("無料枠: 9割まで余裕あり → 止めない", !checkQuota(MODELS, { "test-a": 89 }, limit100).blocked);
+    check("無料枠: 次の1件で9割を超える → 止める", checkQuota(MODELS, { "test-b": 90 }, limit100).blocked);
+    check(
+      "無料枠: 同じモデルを2回使うときは2回分で判定",
+      checkQuota({ A: "x", B: "y", C: "y" }, { y: 89 }, limit100).blocked &&
+        !checkQuota({ A: "x", B: "y", C: "y" }, { y: 88 }, limit100).blocked
+    );
+    check(
+      "無料枠: 上限の上書き(MAGI_DAILY_LIMITS)と表に無いモデル",
+      dailyLimitFor("gemini-3.1-flash-lite", "gemini-3.1-flash-lite=40, bad=x") === 40 &&
+        dailyLimitFor("gemini-3.1-flash-lite", undefined) === 500 &&
+        dailyLimitFor("unknown-model", undefined) === UNKNOWN_MODEL_RPD &&
+        Object.keys(parseDailyLimits("a=1,b=-1,c")).join() === "a"
+    );
+
+    const under = countingProvider();
+    const r1 = await runPipeline([plain], {
+      provider: under.provider,
+      models: MODELS,
+      usage: { "test-a": 80, "test-b": 80, "test-c": 80 },
+      limitFor: limit100,
+    });
+    check("無料枠: 上限の手前 → AI を3回呼ぶ", under.calls.length === 3 && r1.result === "clear", `result=${r1.result}`);
+
+    const over = countingProvider();
+    const r2 = await runPipeline([plain], {
+      provider: over.provider,
+      models: MODELS,
+      usage: { "test-c": 90 },
+      limitFor: limit100,
+    });
+    check(
+      "無料枠: 上限に近い → AI は0回・要確認・理由を記録",
+      over.calls.length === 0 &&
+        r2.aiCalls === 0 &&
+        r2.result === "needs_review" &&
+        ["A", "B", "C"].every((id) => find(r2, id as ReviewRow["reviewer"])?.error?.startsWith(QUOTA_SKIP_REASON)) &&
+        r2.rows.every((x) => x.latency_ms === null || x.reviewer === "redact"),
+      find(r2, "A")?.error ?? ""
+    );
+    check(
+      "無料枠: 止めた理由が内訳に出る",
+      needsReviewReasons(r2.rows.map((x) => ({ ...x, created_at: new Date().toISOString() }))).includes(
+        "AI: 無料枠の上限に近いため呼ばなかった"
+      )
+    );
+
+    // 429 は繰り返し呼ばない(3判定で1回ずつ)
+    let calls429 = 0;
+    const r3 = await runPipeline([plain], {
+      provider: {
+        name: "429",
+        generate: async () => {
+          calls429++;
+          throw new MagiProviderError("HTTP 429: quota", 429);
+        },
+      },
+      models: MODELS,
+    });
+    check("429: 呼ぶのは1判定1回だけ(やり直さない)・要確認", calls429 === 3 && r3.result === "needs_review", `calls=${calls429}`);
+  }
+
+  // ---- 5c. 途中で止まった確認の見分け・表示・集計(DB なし) ----
+  {
+    const now = Date.parse("2026-12-10T03:00:00Z");
+    const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+    const st = (result: string | null, started: string | null, finished: string | null, count: number | null = 3) =>
+      magiStatus({ magi_result: result, magi_started_at: started, magi_finished_at: finished }, count, now);
+    check("状態: 始めて4分・未完了 → 確認中", st("needs_review", ago(4), null) === "running");
+    check("状態: 始めて6分・未完了 → 途中で止まった", st("needs_review", ago(6), null) === "interrupted");
+    check("状態: 終わった要確認 → 要確認", st("needs_review", ago(6), ago(5)) === "needs_review");
+    check("状態: 終わった clear → clear", st("clear", ago(6), ago(5)) === "clear");
+    check("状態: 古い行(時刻なし)・判定0件 → 途中で止まった", st("needs_review", null, null, 0) === "interrupted");
+    check("状態: 古い行(時刻なし)・判定あり → 要確認", st("needs_review", null, null, 5) === "needs_review");
+    check("状態: 未確認", st(null, null, null) === "unchecked");
+    check(
+      "やり直し: 途中で止まった・未確認だけ",
+      canRerunMagi("interrupted") && canRerunMagi("unchecked") && !canRerunMagi("running") && !canRerunMagi("needs_review")
+    );
+
+    // 表示: 前の確認の記録は使わず、今回の理由だけを出す
+    const card = buildMagiCard(
+      { magi_result: "needs_review", magi_started_at: ago(10), magi_finished_at: ago(9) },
+      [
+        { reviewer: "A", verdict: "要確認", rules: ["R9"], reason: "前回の記録", error: null, created_at: ago(120) },
+        { reviewer: "redact", verdict: REDACT_VERDICT.sent, rules: [], reason: null, error: null, created_at: ago(10) },
+        { reviewer: "A", verdict: "問題なし", rules: [], reason: "", error: null, created_at: ago(9) },
+        { reviewer: "B", verdict: "要確認", rules: ["R2"], reason: "企業の広告", error: null, created_at: ago(9) },
+        { reviewer: "C", verdict: DETECT_VERDICT.found, rules: ["qr", "url"], reason: null, error: null, created_at: ago(9) },
+      ],
+      now
+    );
+    check(
+      "表示: 要確認の理由(B の R2、C の QR・URL)を出し、前回の記録は出さない",
+      card.label === "要確認" &&
+        card.items.some((i) => i.includes("判定B") && i.includes("R2")) &&
+        card.items.some((i) => i.includes("QRコード") && i.includes("URL")) &&
+        !card.items.some((i) => i.includes("R9") || i.includes("判定A")),
+      card.items.join(" | ")
+    );
+    const stopped = buildMagiCard({ magi_result: "needs_review", magi_started_at: ago(30), magi_finished_at: null }, [], now);
+    check("表示: 途中で止まった → やり直しを出す", stopped.label === "途中で止まった" && stopped.canRerun);
+
+    // 集計: 見逃し・要確認なのに承認
+    const app = (id: string, status: string, result: string, reviews: TrialAppRow["ai_reviews"] = []): TrialAppRow => ({
+      id,
+      applicant_name: id,
+      status,
+      magi_result: result,
+      magi_started_at: ago(60),
+      magi_finished_at: ago(59),
+      created_at: ago(61),
+      ai_reviews: reviews,
+    });
+    const stats = aggregateTrial(
+      [
+        app("1", "rejected", "clear"),
+        app("2", "displaying", "clear"),
+        app("3", "queued", "needs_review", [
+          { reviewer: "B", verdict: "要確認", rules: ["R2"], error: null, created_at: ago(59) },
+        ]),
+        app("4", "rejected", "needs_review", [
+          { reviewer: "C", verdict: DETECT_VERDICT.found, rules: ["qr"], error: null, created_at: ago(59) },
+        ]),
+        app("5", "pending", "error"),
+        { ...app("6", "pending", "needs_review"), magi_finished_at: null },
+        { ...app("7", "pending", "needs_review"), magi_result: null, magi_started_at: null, magi_finished_at: null },
+      ],
+      now
+    );
+    check(
+      "集計: 見逃し1件・要確認なのに承認1件・途中で止まった1件",
+      stats.reviewed === 6 &&
+        stats.missed === 1 &&
+        stats.needsReviewApproved === 1 &&
+        stats.byStatus.interrupted === 1 &&
+        stats.interruptedPending.length === 1 &&
+        stats.cross.clear.approved === 1 &&
+        stats.reasons.some(([r, n]) => r === "判定B: R2" && n === 1) &&
+        stats.reasons.some(([r]) => r === "点検C: QRコード"),
+      JSON.stringify({ missed: stats.missed, nra: stats.needsReviewApproved, by: stats.byStatus })
+    );
+  }
+
   // ---- 6. 動画: ffmpeg で4コマ抜き出す ----
   {
     const pngPath = path.join(tmp, "plain.png");
@@ -453,6 +610,36 @@ async function main() {
       !JSON.stringify(r.rows).match(/1234|5678|photo\.club|188888/)
     );
     if (calls[0]) fs.writeFileSync(path.join(tmp, "contact-video-frame-masked.jpg"), calls[0].images[0]);
+  }
+
+  // ---- 8. 最後のコマが取れない動画でも止めない(記録した尺が実際より長い) ----
+  {
+    const pngPath = path.join(tmp, "plain.png");
+    const shortPath = path.join(tmp, "short.mp4");
+    execFileSync(ffmpegInstaller.path, [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-loop", "1", "-i", pngPath, "-t", "3", "-r", "10",
+      "-vf", "scale=270:338", "-pix_fmt", "yuv420p", shortPath,
+    ]);
+    const short = fs.readFileSync(shortPath);
+    // 実際は3秒、記録は4秒 → 95% の位置(3.8秒)は取れず、手前の位置で取り直す
+    const t0 = Date.now();
+    const frames = await extractFrames(short, 4).catch((err: unknown) => {
+      console.log(err);
+      return [] as Buffer[];
+    });
+    check(
+      "動画: 最後のコマが尺の外でも、手前で取り直して止めない",
+      frames.length >= MIN_FRAMES,
+      `${frames.length}コマ, ${Date.now() - t0}ms`
+    );
+    timings.push(`尺が短い動画のコマ抜き出し(取り直しあり): ${Date.now() - t0}ms`);
+    // 実際は3秒、記録は40秒 → 取れるのは10%の位置の取り直し(2.4秒)の1コマだけ → error
+    const tooFew = await extractFrames(short, 40).then(
+      (f) => `取れた(${f.length}コマ)`,
+      (err: unknown) => (err instanceof Error ? err.message : String(err))
+    );
+    check("動画: 2コマ未満しか取れない → error", tooFew.includes("取り出せませんでした"), tooFew.slice(0, 80));
   }
 
   console.log("\n--- 隠す処理の時間(コマごと、このPC) ---");

@@ -22,6 +22,9 @@ create table if not exists applications (
   -- MAGI(AIの一次確認)のまとめ。null は未確認
   magi_result text check (magi_result is null or magi_result in ('clear', 'needs_review', 'error')),
   auto_approved boolean not null default false,
+  -- MAGI の確認を始めた時刻・終えた時刻(始めたのに終わっていないまま5分過ぎたら「途中で止まった」)
+  magi_started_at timestamptz,
+  magi_finished_at timestamptz,
   created_at timestamptz not null default now()
 );
 
@@ -37,6 +40,8 @@ alter table applications drop constraint if exists applications_magi_result_chec
 alter table applications add constraint applications_magi_result_check
   check (magi_result is null or magi_result in ('clear', 'needs_review', 'error'));
 alter table applications add column if not exists auto_approved boolean not null default false;
+alter table applications add column if not exists magi_started_at timestamptz;
+alter table applications add column if not exists magi_finished_at timestamptz;
 
 create index if not exists applications_status_idx on applications (status);
 create index if not exists applications_display_order_idx on applications (display_order);
@@ -123,6 +128,8 @@ create table if not exists ai_reviews (
 );
 
 create index if not exists ai_reviews_application_id_idx on ai_reviews (application_id);
+-- 無料枠の回数の見張り(モデルごと・直近24時間の件数)と試行の集計用
+create index if not exists ai_reviews_model_created_at_idx on ai_reviews (model, created_at);
 
 -- 新しい表を API に自動公開しない設定のプロジェクトでは権限が付かないため、service_role に明示的に付ける
 grant select, insert, update on public.notification_logs to service_role;

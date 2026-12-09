@@ -4,11 +4,11 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import type { MagiMode } from "@/lib/magi/config";
 
-// MAGI(AIの一次確認)のモード。今の段階で選べるのは「停止」と「記録だけ」
+// MAGI(AIの一次確認)のモード。今の段階で選べるのは「停止」「記録だけ」「判定を表示」
 const OPTIONS: { mode: MagiMode; label: string; enabled: boolean }[] = [
   { mode: "off", label: "停止", enabled: true },
   { mode: "log_only", label: "記録だけ", enabled: true },
-  { mode: "show", label: "判定を表示", enabled: false },
+  { mode: "show", label: "判定を表示", enabled: true },
   { mode: "auto", label: "自動承認", enabled: false },
 ];
 
@@ -57,7 +57,7 @@ export default function MagiModeToggle({ mode }: { mode: MagiMode }) {
           </button>
         ))}
       </div>
-      <p className="mt-1 text-xs text-gray-500">「判定を表示」と「自動承認」は次の段階で有効になります。</p>
+      <p className="mt-1 text-xs text-gray-500">「自動承認」は試行の結果を見てから有効にします(今は選べません)。</p>
       {error && <p className="mt-1 text-sm text-red-600">{error}</p>}
     </div>
   );

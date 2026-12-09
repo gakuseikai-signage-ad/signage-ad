@@ -11,6 +11,8 @@ import {
   buildContactMessage,
   parseContactInfo,
 } from "@/lib/contactNotice";
+import type { MagiCard } from "@/lib/magi/show";
+import MagiRerunButton from "./MagiRerunButton";
 
 // 自動メールの結果(API の mail)。読めなかったときは null(送れたか分からないので手動連絡を促す)
 // uncertain: 送信が途中で切れた(届いている可能性がある)
@@ -73,10 +75,23 @@ type ContactNotice = {
   unknown?: boolean;
 };
 
+// MAGI の結果の見た目(「判定を表示」のときだけ使う)
+const MAGI_BADGE_CLASS: Record<MagiCard["status"], string> = {
+  clear: "border-green-400 bg-green-50 text-green-900",
+  needs_review: "border-yellow-400 bg-yellow-50 text-yellow-900",
+  error: "border-red-300 bg-red-50 text-red-900",
+  interrupted: "border-gray-400 bg-gray-100 text-gray-800",
+  running: "border-blue-300 bg-blue-50 text-blue-900",
+  unchecked: "border-gray-300 bg-white text-gray-600",
+};
+
+// magi は「判定を表示」(show)のときだけ渡る。記録だけ・停止のときは渡らず、何も出さない
 export default function ApplicationList({
   applications,
+  magi,
 }: {
   applications: (Application & { videoUrl: string })[];
+  magi?: Record<string, MagiCard>;
 }) {
   const router = useRouter();
   const [pendingActionId, setPendingActionId] = useState<string | null>(null);
@@ -314,6 +329,7 @@ export default function ApplicationList({
                   ? `画像(${app.video_duration_seconds.toFixed(0)}秒間表示)`
                   : `動画・尺: ${app.video_duration_seconds.toFixed(1)}秒`}
               </p>
+              {magi?.[app.id] && <MagiSummary card={magi[app.id]} applicationId={app.id} />}
             </div>
           </div>
 
@@ -355,5 +371,25 @@ export default function ApplicationList({
       ))}
     </ul>
     </>
+  );
+}
+
+// AIの一次確認の結果。参考として出すだけで、承認・却下の操作には関わらない
+function MagiSummary({ card, applicationId }: { card: MagiCard; applicationId: string }) {
+  return (
+    <div className="mt-2 rounded border border-dashed border-gray-300 p-2 text-xs">
+      <p className="flex flex-wrap items-center gap-2">
+        <span className="text-gray-500">AIの一次確認(参考)</span>
+        <span className={`rounded border px-2 py-0.5 ${MAGI_BADGE_CLASS[card.status]}`}>{card.label}</span>
+        {card.canRerun && <MagiRerunButton applicationId={applicationId} />}
+      </p>
+      {card.items.length > 0 && (
+        <ul className="mt-1 list-disc pl-5 text-gray-700">
+          {card.items.map((item, i) => (
+            <li key={i}>{item}</li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
