@@ -10,7 +10,8 @@ import { DETECT_VERDICT, QR_VERDICT, REDACT_VERDICT, REVIEW_OK } from "./verdict
 
 type SupabaseServiceClient = ReturnType<typeof createServiceRoleClient>;
 
-export const STATS_ROW_CAP = 2000;
+// Supabase の API は既定で1回に1000行までしか返さないので、それに合わせる(超えたら画面で知らせる)
+export const STATS_ROW_CAP = 1000;
 
 export interface TrialReviewRow {
   reviewer: string;
@@ -52,6 +53,8 @@ export interface TrialStats {
   needsReviewApproved: number;
   // 要確認になった理由の内訳(1件に複数の理由があれば、それぞれ1件と数える)
   reasons: [string, number][];
+  // 内訳に入れなかった未対応の申請の件数(判定を表示のとき以外)
+  pendingHidden: number;
   // 途中で止まった未対応の申請(やり直し用)
   interruptedPending: { id: string; applicantName: string; createdAt: string }[];
 }
@@ -103,7 +106,13 @@ export function needsReviewReasons(reviews: TrialReviewRow[]): string[] {
   return [...out];
 }
 
-export function aggregateTrial(rows: TrialAppRow[], now: number = Date.now()): TrialStats {
+// breakdownPending が false(記録だけ・停止のとき)は、未対応の申請の結果を内訳に入れない
+// (担当者がこれから判断する申請の AI の結果が、集計の画面から読み取れないように)。途中で止まったことだけは出す
+export function aggregateTrial(
+  rows: TrialAppRow[],
+  now: number = Date.now(),
+  breakdownPending = true
+): TrialStats {
   const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0])) as Record<MagiStatus, number>;
   const cross = Object.fromEntries(
     STATUSES.map((s) => [s, { approved: 0, rejected: 0, pending: 0 }])
@@ -113,14 +122,22 @@ export function aggregateTrial(rows: TrialAppRow[], now: number = Date.now()): T
   let reviewed = 0;
   let missed = 0;
   let needsReviewApproved = 0;
+  let pendingHidden = 0;
 
   for (const row of rows) {
     const all = row.ai_reviews ?? [];
     const status = magiStatus(row, all.length, now);
     if (status === "unchecked") continue;
-    reviewed++;
-    byStatus[status]++;
     const decision = humanDecision(row.status);
+    if (status === "interrupted" && decision === "pending") {
+      interruptedPending.push({ id: row.id, applicantName: row.applicant_name, createdAt: row.created_at });
+    }
+    reviewed++;
+    if (decision === "pending" && !breakdownPending) {
+      pendingHidden++;
+      continue;
+    }
+    byStatus[status]++;
     cross[status][decision]++;
     if (status === "clear" && decision === "rejected") missed++;
     if (status === "needs_review" && decision === "approved") needsReviewApproved++;
@@ -129,13 +146,10 @@ export function aggregateTrial(rows: TrialAppRow[], now: number = Date.now()): T
         reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
       }
     }
-    if (status === "interrupted" && decision === "pending") {
-      interruptedPending.push({ id: row.id, applicantName: row.applicant_name, createdAt: row.created_at });
-    }
   }
 
   const reasons = [...reasonCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  return { reviewed, byStatus, cross, missed, needsReviewApproved, reasons, interruptedPending };
+  return { reviewed, byStatus, cross, missed, needsReviewApproved, reasons, pendingHidden, interruptedPending };
 }
 
 // days が null なら全期間。申請の日時で区切る。読めなければ null

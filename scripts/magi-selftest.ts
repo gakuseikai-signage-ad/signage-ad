@@ -525,6 +525,33 @@ async function main() {
     );
   }
 
+  // 記録だけ・停止のとき: 未対応の申請の結果は内訳に入れない(途中で止まったことだけは出す)
+  {
+    const now = Date.parse("2026-12-10T03:00:00Z");
+    const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+    const base = { applicant_name: "x", magi_started_at: ago(60), created_at: ago(61), ai_reviews: [] };
+    const hidden = aggregateTrial(
+      [
+        { ...base, id: "1", status: "pending", magi_result: "clear", magi_finished_at: ago(59) },
+        { ...base, id: "2", status: "pending", magi_result: "needs_review", magi_finished_at: null },
+        { ...base, id: "3", status: "rejected", magi_result: "clear", magi_finished_at: ago(59) },
+      ],
+      now,
+      false
+    );
+    check(
+      "集計(表示しないモード): 未対応は内訳に入れず件数だけ",
+      hidden.reviewed === 3 &&
+        hidden.pendingHidden === 2 &&
+        hidden.byStatus.clear === 1 &&
+        hidden.cross.clear.pending === 0 &&
+        hidden.byStatus.interrupted === 0 &&
+        hidden.interruptedPending.length === 1 &&
+        hidden.missed === 1,
+      JSON.stringify(hidden.byStatus)
+    );
+  }
+
   // ---- 6. 動画: ffmpeg で4コマ抜き出す ----
   {
     const pngPath = path.join(tmp, "plain.png");

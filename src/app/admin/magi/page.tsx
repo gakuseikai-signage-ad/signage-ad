@@ -48,7 +48,8 @@ export default async function MagiTrialPage({
     loadTrialRows(supabase, period.days),
     countRecentRequests(supabase, modelNames),
   ]);
-  const stats = loaded ? aggregateTrial(loaded.rows) : null;
+  // 未対応の申請の結果の内訳は、判定を表示のときだけ出す(記録だけの間に担当者の判断へ影響させないため)
+  const stats = loaded ? aggregateTrial(loaded.rows, undefined, mode === "show") : null;
 
   return (
     <main className="mx-auto max-w-3xl p-8 text-sm">
@@ -93,10 +94,12 @@ export default async function MagiTrialPage({
               <li>
                 要確認だったのに担当者が承認した件数: <span className="font-bold">{stats.needsReviewApproved}件</span>
               </li>
-              <li>
-                確認した申請: {stats.reviewed}件(要確認の割合{" "}
-                {stats.reviewed > 0 ? Math.round((stats.byStatus.needs_review / stats.reviewed) * 100) : 0}%)
-              </li>
+              <li>確認した申請: {stats.reviewed}件</li>
+              {stats.pendingHidden > 0 && (
+                <li className="text-gray-500">
+                  うち未対応 {stats.pendingHidden}件(結果の内訳は「判定を表示」のときだけ出します。下の表と内訳には入りません)
+                </li>
+              )}
             </ul>
           </section>
 
