@@ -23,7 +23,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
   const { data: app, error: readError } = await supabase
     .from("applications")
-    .select("id, status, magi_result, magi_started_at, magi_finished_at")
+    .select("id, status, magi_result, magi_started_at, magi_finished_at, magi_consent_at")
     .eq("id", id)
     .maybeSingle();
   if (readError) {
@@ -32,6 +32,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   }
   if (!app || app.status !== "pending") {
     return NextResponse.json({ error: "未対応の申請だけやり直せます。画面を更新してください。" }, { status: 409 });
+  }
+  if (!app.magi_consent_at) {
+    return NextResponse.json(
+      { error: "AIの確認への同意がない申請のため、AIに送れません。" },
+      { status: 409 }
+    );
   }
 
   // 始めた時刻の無い古い行(0.6.0 より前)は、判定の記録が0件のときだけ途中で止まったとみなす

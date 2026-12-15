@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { readMagiMode } from "@/lib/magi/mode";
 import { UploadError, createIncomingUpload, parseApplicationInput } from "@/lib/uploads";
 
 // 署名付きURLの大量発行(Storage への放置ファイルの量産)を抑える、IP 単位の簡易レート制限。
@@ -65,6 +66,17 @@ export async function POST(req: NextRequest) {
   try {
     parseApplicationInput(body);
     const supabase = createServiceRoleClient();
+    const aiConsent =
+      body !== null &&
+      typeof body === "object" &&
+      (body as Record<string, unknown>).ai_consent === true;
+    const mode = await readMagiMode(supabase);
+    if (mode !== "off" && !aiConsent) {
+      return NextResponse.json(
+        { error: "AIの確認への同意が必要です。ページを再読み込みして、もう一度お試しください。" },
+        { status: 400 }
+      );
+    }
     const { uploadPath, uploadUrl } = await createIncomingUpload(supabase);
     recordIssued(ip, Date.now());
     return NextResponse.json({ ok: true, uploadPath, uploadUrl });

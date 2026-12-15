@@ -21,7 +21,7 @@ export async function runMagiReview(
   const mode = await readMagiMode(supabase);
   if (mode === "off") return;
 
-  // 始める前に、まだ確認していない行だけを needs_review にして自分の番として押さえる(1回の更新で行う)。
+  // 始める前に、同意があり・まだ確認していない行だけを needs_review にして自分の番として押さえる(1回の更新で行う)。
   // ・同じ申請で2回呼ばれても、押さえられた方だけが進む(AIの回数を無駄に使わない)
   // ・関数が途中で止められても(180秒の上限など)、null のまま残らず「要確認」になる。終わったら結果で上書きする
   // ・始めた時刻を残し、終わった時刻(magi_finished_at)が無いまま5分過ぎたら「途中で止まった」と見分ける
@@ -30,6 +30,7 @@ export async function runMagiReview(
     .update({ magi_result: "needs_review", magi_started_at: new Date().toISOString(), magi_finished_at: null })
     .eq("id", applicationId)
     .is("magi_result", null)
+    .not("magi_consent_at", "is", null)
     .select("id, video_path, media_type, video_duration_seconds")
     .maybeSingle();
   if (error) {
@@ -37,8 +38,8 @@ export async function runMagiReview(
     return;
   }
   if (!app) {
-    // 申請が無いか、確認済み(または確認中)
-    console.log("[magi] 確認の対象外(見つからないか確認済み)", { applicationId });
+    // 申請が無いか、同意が無いか、確認済み(または確認中)
+    console.log("[magi] 確認の対象外(見つからない・同意なし・または確認済み)", { applicationId });
     return;
   }
 

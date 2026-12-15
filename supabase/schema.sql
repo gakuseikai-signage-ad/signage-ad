@@ -25,6 +25,8 @@ create table if not exists applications (
   -- MAGI の確認を始めた時刻・終えた時刻(始めたのに終わっていないまま5分過ぎたら「途中で止まった」)
   magi_started_at timestamptz,
   magi_finished_at timestamptz,
+  -- AIの一次確認に同意した時刻(同意が無い申請は null)
+  magi_consent_at timestamptz,
   created_at timestamptz not null default now()
 );
 
@@ -42,6 +44,7 @@ alter table applications add constraint applications_magi_result_check
 alter table applications add column if not exists auto_approved boolean not null default false;
 alter table applications add column if not exists magi_started_at timestamptz;
 alter table applications add column if not exists magi_finished_at timestamptz;
+alter table applications add column if not exists magi_consent_at timestamptz;
 
 create index if not exists applications_status_idx on applications (status);
 create index if not exists applications_display_order_idx on applications (display_order);

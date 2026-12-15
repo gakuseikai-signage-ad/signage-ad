@@ -26,9 +26,11 @@ function isFileDrag(e: DragEvent): boolean {
 export default function ApplyForm({
   maxVideoDurationSeconds,
   maxUploadBytes,
+  aiReview,
 }: {
   maxVideoDurationSeconds: number;
   maxUploadBytes: number;
+  aiReview: boolean;
 }) {
   const MAX_VIDEO_DURATION_SECONDS = maxVideoDurationSeconds;
   const sizeLimitMessage = `ファイルサイズが上限(${formatMegabytes(maxUploadBytes)})を超えています。動画を短くするか、解像度を下げてから申請してください。`;
@@ -44,6 +46,7 @@ export default function ApplyForm({
   const [submitState, setSubmitState] = useState<SubmitState>("idle");
   const [progressLabel, setProgressLabel] = useState("送信中...");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [aiConsent, setAiConsent] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -181,6 +184,7 @@ export default function ApplyForm({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!file) return;
+    if (aiReview && !aiConsent) return;
 
     setSubmitState("submitting");
     setErrorMessage(null);
@@ -193,6 +197,7 @@ export default function ApplyForm({
       video_duration_seconds: videoDuration ?? 0,
       file_type: file.type,
       file_size: file.size,
+      ...(aiReview ? { ai_consent: true } : {}),
     };
 
     try {
@@ -282,6 +287,9 @@ export default function ApplyForm({
         誹謗中傷・政治宗教の勧誘・外部企業の商業広告は掲載できません。学生自身の小規模な創作物販売(同人誌即売会・ハンドメイド作品等)の告知は可能です。
       </p>
       <p className="mt-2 text-sm text-gray-600">
+        ファンアートは、自分で描いた非営利の作品に限ります。公式画像の転載・トレースはできません。公式が二次創作を禁止している作品は掲示できません。
+      </p>
+      <p className="mt-2 text-sm text-gray-600">
         学生会がサイネージを使用する必要がある場合、事前のご連絡なく一時的に表示が切り替わることがあります。あらかじめご了承ください。
       </p>
 
@@ -356,11 +364,43 @@ export default function ApplyForm({
           </p>
         )}
         {durationError && <p className="text-sm text-red-600">{durationError}</p>}
+
+        {aiReview && (
+          <section className="rounded border border-gray-300 bg-gray-50 p-4 text-sm text-gray-700">
+            <h2 className="font-medium text-gray-900">AIによる一次確認について</h2>
+            <p className="mt-2">
+              担当者の負担を減らすため、掲示物の内容をAI(Google の Gemini)が先に確認します。
+            </p>
+            <ul className="mt-2 list-disc space-y-1 pl-5">
+              <li>
+                AIが確認するのは、掲示物の画像(動画の場合は数コマの画像)だけです。お名前とメールアドレスはAIに送りません。
+              </li>
+              <li>
+                AIに送る前に、写っている顔をぼかし、電話番号・メールアドレス・学籍番号・住所などを黒く塗りつぶします。うまく隠せないと判断した画像はAIに送らず、担当者だけが確認します。ただし、すべてを隠せるとは限りません。
+              </li>
+              <li>
+                このAIは無料で利用できるサービスのため、送った画像は Google がサービスの改善に使うことがあり、Google の担当者が見ることもあります。
+              </li>
+              <li>AIが掲示を断ることはありません。掲示するかどうかは、担当者が判断します。</li>
+            </ul>
+            <label className="mt-3 flex items-start gap-2 font-medium text-gray-900">
+              <input
+                type="checkbox"
+                required
+                checked={aiConsent}
+                onChange={(e) => setAiConsent(e.target.checked)}
+                className="mt-1"
+              />
+              <span>上の内容を確認し、同意します(必須)</span>
+            </label>
+          </section>
+        )}
+
         {errorMessage && <p className="text-sm text-red-600">{errorMessage}</p>}
 
         <button
           type="submit"
-          disabled={!file || submitState === "submitting"}
+          disabled={!file || (aiReview && !aiConsent) || submitState === "submitting"}
           className="rounded bg-black px-4 py-2 text-white disabled:opacity-40"
         >
           {submitState === "submitting" ? progressLabel : "申請する"}

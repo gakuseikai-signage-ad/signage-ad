@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { readMagiMode } from "@/lib/magi/mode";
 import { triggerMagiReview } from "@/lib/magi/trigger";
 import { mediaCategory } from "@/lib/media";
 import {
@@ -20,9 +21,20 @@ export async function POST(req: NextRequest) {
     const incoming = parseIncomingPath(
       body && typeof body === "object" ? (body as Record<string, unknown>).upload_path : undefined
     );
+    const aiConsent =
+      body !== null &&
+      typeof body === "object" &&
+      (body as Record<string, unknown>).ai_consent === true;
     let input;
     try {
       input = parseApplicationInput(body);
+      const mode = await readMagiMode(supabase);
+      if (mode !== "off" && !aiConsent) {
+        throw new UploadError(
+          "AIの確認への同意が必要です。ページを再読み込みして、もう一度お試しください。",
+          400
+        );
+      }
     } catch (err) {
       // 入力が不正なら、アップロード済みのファイルも残さない
       const { error } = await supabase.storage.from(BUCKET).remove([incoming.path]);
@@ -55,6 +67,7 @@ export async function POST(req: NextRequest) {
       media_type: mediaType,
       requested_display_days: input.requestedDisplayDays,
       status: "pending",
+      ...(aiConsent ? { magi_consent_at: new Date().toISOString() } : {}),
     }).select("id").single();
 
     if (insertError) {
@@ -74,10 +87,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "申請の登録に失敗しました。" }, { status: 500 });
     }
 
-    // MAGI(AIの一次確認): レスポンスのあとで別の関数に頼む。モードが off なら何もしない。
+    // MAGI(AIの一次確認): 同意がある申請だけ、レスポンスのあとで別の関数に頼む。モードが off なら何もしない。
     // 失敗しても申請の受け付けには影響させない
     const applicationId = inserted?.id;
-    if (typeof applicationId === "string") {
+    if (aiConsent && typeof applicationId === "string") {
       const requestUrl = req.url;
       after(() => triggerMagiReview(supabase, applicationId, requestUrl));
     }
