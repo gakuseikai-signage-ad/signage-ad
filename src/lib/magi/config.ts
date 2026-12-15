@@ -80,7 +80,7 @@ export function parseDailyLimits(env: string | undefined): Record<string, number
   return out;
 }
 
-// 確認を始めてからこの時間が過ぎても終わっていなければ「途中で止まった」とみなす(関数の上限60秒に十分な余裕)
+// 確認を始めてからこの時間が過ぎても終わっていなければ「途中で止まった」とみなす(関数の上限180秒に十分な余裕)
 export const MAGI_STALE_MS = 5 * 60 * 1000;
 
 // gemini: Gemini API を呼ぶ / fake: 通信せず決まった結果を返す(開発・確認用)。
@@ -97,14 +97,14 @@ export const MAX_SIDE = 768;
 // 動画から抜き出すコマの位置(尺に対する割合)
 export const FRAME_POSITIONS = [0.1, 0.4, 0.7, 0.95];
 
-// 隠す処理全体の時間の上限(ミリ秒)。超えたらAIに送らず担当者へ回す(関数の maxDuration 60秒に収めるため)
-export const REDACT_BUDGET_MS = 25_000;
+// 隠す処理全体の時間の上限(ミリ秒)。超えたらAIに送らず担当者へ回す(関数の maxDuration 180秒に収めるため)
+export const REDACT_BUDGET_MS = 120_000;
 
 // 1回のAI呼び出しの時間の上限(ミリ秒)。全体の締め切りまでの残りがこれより短ければ、残りに合わせる
 export const AI_TIMEOUT_MS = 20_000;
 
-// 確認全体の締め切り(確認の関数が呼ばれてからのミリ秒)。maxDuration 60秒より手前で、記録を書く時間を残す
-export const REVIEW_DEADLINE_MS = 50_000;
+// 確認全体の締め切り(確認の関数が呼ばれてからのミリ秒)。maxDuration 180秒より手前で、記録を書く時間を残す
+export const REVIEW_DEADLINE_MS = 165_000;
 
 // AIを呼ぶ前に、締め切りまでこれだけ残っていなければ、呼ばずに要確認で終える(ミリ秒)
 export const AI_MIN_REMAINING_MS = 5_000;

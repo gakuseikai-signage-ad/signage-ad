@@ -9,7 +9,7 @@ import { runMagiReview } from "@/lib/magi/run";
 
 export const runtime = "nodejs";
 // 隠す処理(動画は4コマ)と AI の呼び出しが収まる長さ。after() の処理もこの上限で止まる
-export const maxDuration = 60;
+export const maxDuration = 180;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

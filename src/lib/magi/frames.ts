@@ -39,7 +39,7 @@ function ffmpegPath(): Promise<string> {
   return ffmpegPathPromise;
 }
 
-// コマ抜き出し全体の上限時間(ミリ秒)。関数の maxDuration(60秒)を食いつぶさないため
+// コマ抜き出し全体の上限時間(ミリ秒)。関数の maxDuration(180秒)を食いつぶさないため
 export const EXTRACT_FRAMES_BUDGET_MS = 15_000;
 
 // 1コマあたりの上限時間(ミリ秒)
