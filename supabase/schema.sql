@@ -132,6 +132,8 @@ create index if not exists ai_reviews_application_id_idx on ai_reviews (applicat
 create index if not exists ai_reviews_model_created_at_idx on ai_reviews (model, created_at);
 
 -- 新しい表を API に自動公開しない設定のプロジェクトでは権限が付かないため、service_role に明示的に付ける
+grant select, insert, update, delete on public.applications to service_role;
+grant select, insert, update on public.display_settings to service_role;
 grant select, insert, update on public.notification_logs to service_role;
 grant select, insert on public.ai_reviews to service_role;
 
