@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { notifyDiscordNewApplication } from "@/lib/discordNotice";
 import { readMagiMode } from "@/lib/magi/mode";
 import { triggerMagiReview } from "@/lib/magi/trigger";
 import { mediaCategory } from "@/lib/media";
@@ -90,6 +91,19 @@ export async function POST(req: NextRequest) {
     // MAGI(AIの一次確認): 同意がある申請だけ、レスポンスのあとで別の関数に頼む。モードが off なら何もしない。
     // 失敗しても申請の受け付けには影響させない
     const applicationId = inserted?.id;
+    // 学生会の Discord の連絡用チャンネルへ「承認待ちの申請が届いた」ことを知らせる(未設定なら何もしない)
+    if (typeof applicationId === "string") {
+      const requestUrl = req.url;
+      after(() =>
+        notifyDiscordNewApplication({
+          applicationId,
+          applicantType: input.applicantType,
+          mediaType,
+          requestedDisplayDays: input.requestedDisplayDays,
+          requestUrl,
+        })
+      );
+    }
     if (aiConsent && typeof applicationId === "string") {
       const requestUrl = req.url;
       after(() => triggerMagiReview(supabase, applicationId, requestUrl));
